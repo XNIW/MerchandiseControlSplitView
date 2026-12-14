@@ -89,7 +89,9 @@ class Task144IndependentProgressDeviceTest {
                 assertNull(sBefore.lastRemoteAppliedAt); assertNull(pBefore.lastRemoteAppliedAt); assertNull(qBefore.lastRemoteAppliedAt)
                 assertEquals(supplier.id, p.supplierId); assertNull(q.supplierId)
                 assertEquals(1, f.db.supplierDao().count()); assertEquals(2, f.db.productDao().count())
-                assertEquals(0, f.db.syncEventOutboxDao().countAll()); assertTrue(f.backend.records().isEmpty())
+                val localProvenance = f.localIntentProvenance()
+                assertEquals(setOf(p.id, q.id), localProvenance.map { BusinessResolutionLedger.decode(it).productId }.toSet())
+                assertTrue(f.dispatchableOutbox().isEmpty()); assertTrue(f.backend.records().isEmpty())
                 val typed = runCatching { CatalogTextCanonicalizer.supplierName(invalid.name) }.exceptionOrNull()
                 assertTrue(typed is CatalogTextValidationException)
                 typed as CatalogTextValidationException
@@ -123,7 +125,8 @@ class Task144IndependentProgressDeviceTest {
                 val params = T11Contract.json.decodeFromString<SyncEventRecordRpcParams>(notifications.single().getValue("rawParams").jsonPrimitive.content)
                 assertEquals(SyncEventEntityIds(productIds = listOf(qBefore.remoteId)), params.entityIds)
                 assertEquals(1, f.backend.records().filterKind("EVENT_ACK").size)
-                assertEquals(0, f.db.syncEventOutboxDao().countAll())
+                assertTrue(f.dispatchableOutbox().isEmpty())
+                assertTrue(f.localIntentProvenance().containsAll(localProvenance))
                 assertEquals(setOf(p.id), f.db.productDao().getCatalogPushCandidates().map { it.product.id }.toSet())
                 assertTrue(f.repository.hasCatalogCloudPendingWorkInclusive())
                 listOf("products", "suppliers", "supplier_remote_refs", "sync_recovery_baseline", "business_data_scope_binding").forEach {
@@ -154,7 +157,9 @@ class Task144IndependentProgressDeviceTest {
                 f.push().getOrThrow()
                 val second = f.addEditedProduct("T11-NATIVE-SECOND", "Second ACK")
                 f.push().getOrThrow()
-                val pending = f.db.syncEventOutboxDao().listPending(T11Contract.OWNER, 10)
+                val localProvenance = f.localIntentProvenance()
+                assertEquals(setOf(first.id, second.id), localProvenance.map { BusinessResolutionLedger.decode(it).productId }.toSet())
+                val pending = f.dispatchableOutbox()
                 assertEquals(2, pending.size)
                 assertTrue(pending.all { it.eventType == SyncEventTypes.CATALOG_CHANGED })
                 val firstRef = requireNotNull(f.db.productRemoteRefDao().getByProductId(first.id))
@@ -199,7 +204,8 @@ class Task144IndependentProgressDeviceTest {
                 assertNull(f.db.syncEventOutboxDao().getById(pending[1].id))
                 val retained = requireNotNull(f.db.syncEventOutboxDao().getById(corrupted.id))
                 assertEquals(corrupted.copy(lastErrorType = "invalid_persisted_entity_ids"), retained)
-                assertEquals(1, f.db.syncEventOutboxDao().countAll())
+                assertEquals(listOf(retained), f.dispatchableOutbox())
+                assertEquals(localProvenance, f.localIntentProvenance())
                 before.filterKeys { it != "sync_event_outbox" }.forEach { (table, raw) -> assertEquals(raw, f.snapshot(table)) }
                 f.assertUnrelatedDomainsUntouched()
                 expected = f.snapshots(); ledgerAfter = f.backend.records()
@@ -219,6 +225,7 @@ class Task144IndependentProgressDeviceTest {
                 val context = t11Context(scenario, fresh = true)
                 var expected = emptyMap<String, String>()
                 var originalLedger = emptyList<JsonObject>()
+                lateinit var recoveryJournal: SyncRecoveryJournal
                 T11Fixture(context).use { f ->
                     f.seed()
                     val product = f.addEditedProduct("T11-NATIVE-$scenario", "Actual sealed body")
@@ -227,7 +234,8 @@ class Task144IndependentProgressDeviceTest {
                     assertNull(refBefore.lastRemoteAppliedAt)
                     f.backend.failBusiness = true
                     assertTrue(f.push().exceptionOrNull() is IOException)
-                    val receipt = f.db.syncEventOutboxDao().listPending(T11Contract.OWNER, 10).single()
+                    assertEquals(setOf(product.id), f.localIntentProvenance().map { BusinessResolutionLedger.decode(it).productId }.toSet())
+                    val receipt = f.dispatchableOutbox().single()
                     assertEquals(BUSINESS_WRITE_EVENT, receipt.eventType); assertEquals("PRODUCTS", receipt.domain)
                     assertEquals(1, receipt.attemptCount)
                     assertEquals("business_write_response_unconfirmed", receipt.lastErrorType)
@@ -254,18 +262,31 @@ class Task144IndependentProgressDeviceTest {
                 // Reopen the actual damaged predecessor before the protected replay, without reseed.
                 T11Fixture(T11OwnedContext(context.baseContext, context.runId, scenario, fresh = false)).use { reopened ->
                     assertEquals(expected, reopened.snapshots()); assertEquals(originalLedger, reopened.backend.records())
-                    reopened.qualify()
-                    val result = reopened.push()
+                    val state = reopened.qualify(Task126BusinessDataScopeStatus.ERROR_RECOVERABLE)
+                    assertEquals("sync_recovery_required", state.errorCode)
+                    assertEquals(Task126OwnerStoreGateDecision.Allowed,
+                        Task126OwnerStoreGate.validate(requireNotNull(state.boundScope), T11Contract.scope))
+                    assertFalse(state.allowsCloudSync)
+                    recoveryJournal = requireNotNull(reopened.db.syncRecoveryJournalDao().get())
+                    assertEquals(T11Contract.scope.ownerHash, recoveryJournal.ownerHash)
+                    assertEquals(T11Contract.scope.storeId, recoveryJournal.storeScope)
+                    assertEquals(T11Contract.SHOP, recoveryJournal.shopId)
+                    assertEquals(T11Contract.DEVICE, recoveryJournal.deviceId)
+                    assertEquals(SyncRecoveryAuthorizationModes.SAME_SCOPE, recoveryJournal.authorizationMode)
+                    assertEquals(SyncRecoveryJournalPhases.REQUIRED, recoveryJournal.phase)
+                    assertEquals("local_snapshot_unavailable", recoveryJournal.reason)
+                    val result = runCatching { reopened.push().getOrThrow() }
                     reopened.saveEvidence("exercise-observation.json", reopened.evidence(result.exceptionOrNull()?.message))
                     val failure = result.exceptionOrNull()
-                    assertTrue(failure is IllegalArgumentException)
-                    assertEquals(if (scenario == "scope") "business_write_scope_mismatch" else "business_write_receipt_mismatch", failure?.message)
+                    assertTrue(failure is Task126BusinessDataScopeChangedException)
+                    assertEquals("business_data_scope_not_ready", failure?.message)
                     assertEquals("No new business OR notification entry, not merely no extra remote row", originalLedger, reopened.backend.records())
                     assertEquals(expected, reopened.snapshots())
-                    reopened.assertUnrelatedDomainsUntouched()
+                    reopened.assertUnrelatedDomainsUntouched(recoveryJournal)
                 }
                 T11Fixture(T11OwnedContext(context.baseContext, context.runId, scenario, fresh = false)).use { reopened ->
                     assertEquals(expected, reopened.snapshots()); assertEquals(originalLedger, reopened.backend.records())
+                    reopened.assertUnrelatedDomainsUntouched(recoveryJournal)
                     reopened.saveEvidence("verified.json", reopened.evidence("$scenario rejected before any new mutating transport entry; no ACK"))
                 }
             }
