@@ -114,12 +114,13 @@ internal class T11Fixture(val context: T11OwnedContext) : AutoCloseable {
         db.withTransaction { validateShopSyncActiveReceipt(db, baseline.generationId, decodeRecoveryCheckpointJson(baseline.checkpointJson)) }
         qualify()
     }
-    suspend fun qualify() {
+    suspend fun qualify(expectedStatus: Task126BusinessDataScopeStatus = Task126BusinessDataScopeStatus.READY): Task126BusinessDataScopeState {
         val state = DefaultInventoryRepository(db, shopSyncReadRemoteDataSource = reader).resolveBusinessDataScope(T11Contract.scope)
-        assertEquals(Task126BusinessDataScopeStatus.READY, state.status)
+        assertEquals(expectedStatus, state.status)
         tracker = CatalogSyncStateTracker(state)
         repository = DefaultInventoryRepository(db, shopSyncReadRemoteDataSource = reader, businessDataScopeRuntimeGuard = tracker)
         assertNull(repository.onCatalogChanged); assertNull(repository.onProductCatalogChanged)
+        return state
     }
     suspend fun push() = tracker.withBusinessDataScopeFlight(T11Contract.OWNER, T11Contract.shop) {
         repository.syncCatalogQuickWithEvents(backend, prices, backend.events, T11Contract.OWNER,
@@ -129,6 +130,18 @@ internal class T11Fixture(val context: T11OwnedContext) : AutoCloseable {
         repository.drainSyncEventsFromRemote(backend, prices, backend.events, T11Contract.OWNER,
             progressReporter = CatalogSyncProgressReporter { }, selectedShop = T11Contract.shop)
     }
+    private suspend fun outboxEntries(): List<SyncEventOutboxEntry> {
+        val dao = db.syncEventOutboxDao()
+        return dao.listPending(T11Contract.OWNER, 100).also { assertEquals(dao.countAll(), it.size) }
+    }
+    suspend fun dispatchableOutbox(): List<SyncEventOutboxEntry> =
+        outboxEntries().filter { it.eventType != BUSINESS_RESOLUTION_EVENT }
+
+    suspend fun localIntentProvenance(): List<SyncEventOutboxEntry> =
+        outboxEntries().filter { it.eventType == BUSINESS_RESOLUTION_EVENT }.onEach {
+            assertEquals("intent_provenance", BusinessResolutionLedger.decode(it).kind)
+        }
+
     suspend fun addEditedProduct(barcode: String, name: String, supplier: Long? = null): Product {
         repository.addProduct(Product(barcode = barcode, productName = name + " draft", supplierId = supplier))
         val created = requireNotNull(repository.findProductByBarcode(barcode))
@@ -159,8 +172,8 @@ internal class T11Fixture(val context: T11OwnedContext) : AutoCloseable {
         put("tables", buildJsonObject { snapshots().forEach { (table, raw) -> put(table, raw) } })
         put("mutatingTransportEntries", JsonArray(backend.records()))
     }
-    suspend fun assertUnrelatedDomainsUntouched() {
-        assertNull(db.syncRecoveryJournalDao().get())
+    suspend fun assertUnrelatedDomainsUntouched(expectedJournal: SyncRecoveryJournal? = null) {
+        assertEquals(expectedJournal, db.syncRecoveryJournalDao().get())
         assertEquals(0, db.productPriceDao().countAll()); assertEquals(0, db.historyEntryDao().countUserVisible())
         db.openHelper.readableDatabase.query("PRAGMA foreign_key_check").use { assertFalse(it.moveToFirst()) }
     }
