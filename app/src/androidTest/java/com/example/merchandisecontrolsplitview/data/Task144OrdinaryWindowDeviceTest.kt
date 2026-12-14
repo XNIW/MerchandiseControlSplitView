@@ -55,8 +55,8 @@ class Task144OrdinaryWindowDeviceTest {
         assertNull(f.db.syncRecoveryJournalDao().get())
         assertTrue(f.recoveryRequests.isEmpty())
         assertTrue(f.reader.errors.isEmpty())
-        assertEquals(listOf(42L), f.reader.eventAfterIds)
-        assertEquals(listOf(45L), f.reader.eventIds.flatten()) // 42 -> 45 is sparse but valid.
+        assertEquals(listOf(42L to "42", 42L to "45"), f.reader.eventWindows)
+        assertEquals(listOf(emptyList(), listOf(45L)), f.reader.eventIds) // 42 -> 45 is sparse but valid.
         assertEquals(1, f.wire.ordinaryCalls("shop_sync_rows_by_ids_v1"))
         assertEquals(0, f.wire.ordinaryCalls("shop_sync_recovery_page_v1"))
         assertEquals(listOf("45"), f.wire.targetedFences())
@@ -75,9 +75,10 @@ class Task144OrdinaryWindowDeviceTest {
         assertFalse(noWork.syncEventsOrdinaryPending)
         assertEquals(published, f.publication())
         assertEquals(targeted, f.wire.ordinaryCalls("shop_sync_rows_by_ids_v1"))
-        assertEquals(listOf(42L, 45L), f.reader.eventAfterIds)
-        assertEquals(2, f.wire.ordinaryCalls("shop_sync_recovery_checkpoint_v1"))
-        assertEquals(2, f.wire.ordinaryCalls("shop_sync_event_page_v1"))
+        assertEquals(listOf(42L to "42", 42L to "45", 45L to "45"), f.reader.eventWindows)
+        assertEquals(listOf(emptyList(), listOf(45L), emptyList()), f.reader.eventIds)
+        assertEquals(1, f.wire.ordinaryCalls("shop_sync_recovery_checkpoint_v1"))
+        assertEquals(3, f.wire.ordinaryCalls("shop_sync_event_page_v1"))
         assertEquals(2, f.wire.ordinaryCalls("shop_sync_convergence_marker_v1"))
         assertEquals(0, f.wire.ordinaryCalls("shop_sync_recovery_page_v1"))
         assertEquals(Task126BusinessDataScopeStatus.READY, f.tracker.businessDataScopeState.value.status)
@@ -92,23 +93,24 @@ class Task144OrdinaryWindowDeviceTest {
         f.assertFallback(SyncEventApplyStatusReasons.MISSING_ENTITY_IDS, expectedCode = null, blockingId = 45L)
         assertEquals(listOf(true), f.reader.ordinaryCheckpointRequiresRecovery)
         assertEquals(listOf("45"), f.reader.ordinaryCheckpointBlockingIds)
-        assertEquals(0, f.wire.ordinaryCalls("shop_sync_event_page_v1"))
+        assertEquals(listOf(42L to "42"), f.reader.eventWindows)
+        assertEquals(listOf(emptyList<Long>()), f.reader.eventIds)
     }
 
     @Test
     fun invalidEventCursorPreservesAAndRequestsRecovery() = ordinaryCase(OrdinaryCase.INVALID_CURSOR) { f ->
         f.assertFallback(SyncEventApplyStatusReasons.CONVERGENCE_PROOF_REQUIRED,
             expectedCode = "event_cursor_not_increasing", blockingId = null)
-        assertEquals(listOf(42L), f.reader.eventAfterIds)
-        assertEquals(1, f.wire.ordinaryCalls("shop_sync_event_page_v1"))
+        assertEquals(listOf(42L to "42", 42L to "45"), f.reader.eventWindows)
+        assertEquals(listOf(emptyList<Long>()), f.reader.eventIds)
     }
 
     @Test
     fun changedEventSnapshotFencePreservesAAndRequestsRecovery() = ordinaryCase(OrdinaryCase.CHANGED_AS_OF) { f ->
         f.assertFallback(SyncEventApplyStatusReasons.CONVERGENCE_PROOF_REQUIRED,
             expectedCode = "event_as_of_max_id_mismatch", blockingId = null)
-        assertEquals(listOf(42L), f.reader.eventAfterIds)
-        assertEquals(1, f.wire.ordinaryCalls("shop_sync_event_page_v1"))
+        assertEquals(listOf(42L to "42", 42L to "45"), f.reader.eventWindows)
+        assertEquals(listOf(emptyList<Long>()), f.reader.eventIds)
     }
 }
 
@@ -326,7 +328,7 @@ private class OrdinaryObservedReader(
     private val root: File
 ) : ShopSyncReadRemoteDataSource by actual {
     val errors = mutableListOf<String>()
-    val eventAfterIds = mutableListOf<Long>()
+    val eventWindows = mutableListOf<Pair<Long, String>>()
     val eventIds = mutableListOf<List<Long>>()
     val ordinaryCheckpointRequiresRecovery = mutableListOf<Boolean>()
     val ordinaryCheckpointBlockingIds = mutableListOf<String?>()
@@ -354,7 +356,7 @@ private class OrdinaryObservedReader(
             observe("checkpoint", result.exceptionOrNull(), value)
         }
     override suspend fun eventPage(context: ShopSyncRpcContext, afterId: Long, limit: Int): Result<ShopSyncEventPage> {
-        eventAfterIds += afterId
+        eventWindows += afterId to requireNotNull(context.expectedEventMaxId)
         return actual.eventPage(context, afterId, limit).also {
             it.getOrNull()?.let { page -> eventIds += page.rows.map { row -> row.id } }
             observe("eventPage", it.exceptionOrNull())
@@ -412,15 +414,18 @@ private class OrdinaryWire(private val root: File, private val case: OrdinaryCas
             }
             "shop_sync_event_page_v1" -> {
                 check(ordinary)
-                check(params.text("p_expected_event_max_id") == "45")
+                val fence = params.text("p_expected_event_max_id")
+                check(fence == "42" || fence == "45")
                 val after = params.text("p_after_id").toLong()
                 check(after == 42L || after == 45L)
-                val asOf = if (case == OrdinaryCase.CHANGED_AS_OF) "44" else "45"
+                check(fence != "42" || after == 42L)
+                val preflight = fence == "42"
+                val asOf = if (!preflight && case == OrdinaryCase.CHANGED_AS_OF) "44" else fence
                 envelope("shop-sync-event-page-v1") {
                     put("scopeEventMaxId", "45"); put("asOfEventMaxId", asOf)
-                    put("asOfDomainEventMaxIds", c.json.encodeToJsonElement(ordinaryCheckpoint(true, "42").syncEvents.domainMaxIds))
+                    put("asOfDomainEventMaxIds", c.json.encodeToJsonElement(ordinaryCheckpoint(!preflight, "42").syncEvents.domainMaxIds))
                     put("pageLimit", params.getValue("p_limit")); put("nextAfterId", JsonNull); put("hasMore", false)
-                    put("rows", if (after == 45L) JsonArray(emptyList()) else JsonArray(listOf(buildJsonObject {
+                    put("rows", if (preflight || after == 45L) JsonArray(emptyList()) else JsonArray(listOf(buildJsonObject {
                         put("id", if (case == OrdinaryCase.INVALID_CURSOR) "42" else "45")
                         put("owner_user_id", c.OWNER); put("shop_id", c.SHOP); put("authorized_shop_id", c.SHOP)
                         put("domain", "catalog"); put("event_type", "catalog_changed"); put("source", "synthetic_peer")
