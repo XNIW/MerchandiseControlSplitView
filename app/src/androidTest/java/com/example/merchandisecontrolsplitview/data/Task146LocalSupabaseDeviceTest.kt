@@ -56,8 +56,13 @@ class Task146LocalSupabaseDeviceTest {
         val runRoot = File(target.cacheDir, "task146-supabase-${UUID.randomUUID()}")
         val context = T20IsolatedDatabaseContext(target, runRoot)
         var phase = "fixture"
+        val timeoutMillis = when {
+            expectConditionalConflict -> 540_000L
+            expectAdminTombstone -> 420_000L
+            else -> 150_000L
+        }
         try {
-            withTimeout(if (expectAdminTombstone || expectConditionalConflict) 540_000L else 150_000L) {
+            withTimeout(timeoutMillis) {
                 val fixture = try {
                     Fixture(JSONObject(secretInput.readText()))
                 } finally {
