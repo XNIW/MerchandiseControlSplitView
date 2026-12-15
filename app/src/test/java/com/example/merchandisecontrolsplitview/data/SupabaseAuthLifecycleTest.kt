@@ -71,6 +71,44 @@ import kotlin.time.Duration.Companion.seconds
 @OptIn(ExperimentalCoroutinesApi::class, SupabaseInternal::class, InternalAPI::class)
 class SupabaseAuthLifecycleTest {
     @Test
+    fun `cold SDK restore with verified empty storage publishes signed out`() = runTest(timeout = 15.seconds) {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val storage = ControlledSessionStorage()
+        val sdk = owned(dispatcher, storage, SuspendedRefreshEngine(dispatcher, syntheticSession("account-a", "unused")))
+        val manager = SupabaseAuthManager(sdk.owner, "synthetic-google-client", scope = backgroundScope)
+        try {
+            manager.restoreSession()
+            runCurrent()
+            assertEquals(AuthState.SignedOut, manager.state.value)
+            assertNull(manager.localIdentity.value)
+        } finally {
+            manager.shutdown()
+            sdk.owner.close()
+        }
+    }
+
+    @Test
+    fun `cold SDK restore does not treat unreadable storage as absent`() = runTest(timeout = 15.seconds) {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val previous = syntheticSession("account-a", "unreadable")
+        val stored = ControlledSessionStorage(previous).apply { loadFails = true }
+        val uncertain = ControlledSessionStorage().apply { readbackFails = true }
+        for (storage in listOf(stored, uncertain)) {
+            val sdk = owned(dispatcher, storage, SuspendedRefreshEngine(dispatcher, previous))
+            val manager = SupabaseAuthManager(sdk.owner, "synthetic-google-client", scope = backgroundScope)
+            try {
+                manager.restoreSession()
+                runCurrent()
+                assertEquals(AuthState.Checking, manager.state.value)
+                assertEquals(if (storage === stored) previous else null, storage.value)
+            } finally {
+                manager.shutdown()
+                sdk.owner.close()
+            }
+        }
+    }
+
+    @Test
     fun `manager local logout HTTP500 cannot leave a session that restores on restart`() = runTest(timeout = 15.seconds) {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val storage = ControlledSessionStorage()
@@ -841,13 +879,17 @@ class SupabaseAuthLifecycleTest {
 }
 
 private class ControlledSessionStorage(var value: UserSession? = null) : SessionManager {
+    var loadFails = false
     var deleteFails = false
     var readbackFails = false
     var blockDelete = false
     val deleteStarted = CompletableDeferred<Unit>()
     val releaseDelete = CompletableDeferred<Unit>()
     override suspend fun saveSession(session: UserSession) { value = session }
-    override suspend fun loadSession(): UserSession = value ?: error("No synthetic session")
+    override suspend fun loadSession(): UserSession {
+        if (loadFails) throw IOException("Synthetic session read failure")
+        return value ?: error("No synthetic session")
+    }
     override suspend fun deleteSession() {
         if (deleteFails) throw IOException("Synthetic session deletion failure")
         if (blockDelete) {
