@@ -1,0 +1,305 @@
+package com.example.merchandisecontrolsplitview.data
+
+import android.app.Application
+import android.net.Uri
+import android.os.Bundle
+import android.os.SystemClock
+import android.util.Base64
+import androidx.room.Room
+import androidx.room.withTransaction
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import io.github.jan.supabase.SupabaseClient
+import io.github.jan.supabase.annotations.SupabaseInternal
+import io.github.jan.supabase.auth.Auth
+import io.github.jan.supabase.auth.MemoryCodeVerifierCache
+import io.github.jan.supabase.auth.MemorySessionManager
+import io.github.jan.supabase.auth.auth
+import io.github.jan.supabase.auth.providers.builtin.Email
+import io.github.jan.supabase.createSupabaseClient
+import io.github.jan.supabase.logging.LogLevel
+import io.github.jan.supabase.postgrest.Postgrest
+import java.io.File
+import java.util.UUID
+import kotlin.time.Duration.Companion.seconds
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import org.json.JSONObject
+import org.junit.Assume.assumeTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+
+/** Real Supabase and Room. The separated test runner does not launch ordinary app auth or UI. */
+@RunWith(AndroidJUnit4::class)
+class Task146LocalSupabaseDeviceTest {
+    @OptIn(SupabaseInternal::class)
+    @Test
+    fun recoverAndSyncCatalogWithLocalSession(): Unit = runBlocking {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val args = InstrumentationRegistry.getArguments()
+        assumeTrue("Requires the owned Supabase fixture", args.getString("task146LocalSupabase") == "true")
+        check(instrumentation is MobileSyncPerformanceTestRunner)
+        val target = instrumentation.targetContext
+        check(target.applicationContext.javaClass == Application::class.java)
+        val runId = args.getString("task146RunId").orEmpty()
+        check(Regex("[a-z0-9-]{1,24}").matches(runId))
+        val secretInput = File(target.filesDir, "task146-supabase-$runId.json")
+        val runRoot = File(target.cacheDir, "task146-supabase-${UUID.randomUUID()}")
+        val context = T20IsolatedDatabaseContext(target, runRoot)
+        var phase = "fixture"
+        try {
+            withTimeout(150_000L) {
+                val fixture = try {
+                    Fixture(JSONObject(secretInput.readText()))
+                } finally {
+                    check(!secretInput.exists() || secretInput.delete())
+                }
+                val client = createSupabaseClient(fixture.url, fixture.anonKey) {
+                    defaultLogLevel = LogLevel.NONE
+                    requestTimeout = 12.seconds
+                    install(Auth) {
+                        autoLoadFromStorage = false
+                        autoSaveToStorage = false
+                        autoSetupPlatform = false
+                        sessionManager = MemorySessionManager()
+                        codeVerifierCache = MemoryCodeVerifierCache()
+                    }
+                    install(Postgrest)
+                }
+                try {
+                    phase = "email_sign_in"
+                    client.auth.signInWith(Email) {
+                        email = fixture.email
+                        password = fixture.password
+                    }
+                    check(client.auth.currentUserOrNull()?.id == fixture.owner)
+                    val reader = SupabaseShopSyncReadRemoteDataSource(client)
+                    val catalog = SupabaseCatalogRemoteDataSource(client)
+                    val prices = SupabaseProductPriceRemoteDataSource(client)
+                    val events = SupabaseSyncEventRemoteDataSource(client)
+                    val scope = task126ActiveOwnerStoreScope(fixture.owner, fixture.shop)
+                    var androidRemoteId: String? = null
+                    withDatabase(context) { db ->
+                        phase = "recover_canonical_room"
+                        recoverRoom(context, db, reader, client, fixture, scope, prepare = true)
+                        phase = "catalog_read_room"
+                        val (repository, _) = qualifiedRepository(db, reader, scope)
+                        val seeded = requireNotNull(repository.findProductByBarcode(fixture.seedBarcode))
+                        check(seeded.retailPrice == fixture.seedPrice && seeded.stockQuantity == fixture.seedQuantity)
+                        check(seeded.supplierId != null && seeded.categoryId != null)
+                        fixture.peer?.let { expected ->
+                            val shared = requireNotNull(repository.findProductByBarcode(expected.barcode))
+                            check(shared.productName == expected.name && shared.retailPrice == expected.price)
+                            check(shared.stockQuantity == expected.quantity)
+                        }
+
+                        phase = "foreign_shop_access"
+                        val foreign = catalog.fetchCatalog(fixture.foreignShop).getOrThrow()
+                        check(foreign.products.isEmpty() && foreign.suppliers.isEmpty() && foreign.categories.isEmpty())
+
+                        if (args.getString("task146ReadOnly") != "true") {
+                            phase = "save_without_transport"
+                            val barcode = "ECO1215-ANDROID-$runId"
+                            check(repository.findProductByBarcode(barcode) == null)
+                            val localId = repository.addProductAndReturnId(Product(
+                                barcode = barcode, productName = "Android cross-platform",
+                                retailPrice = 8711.0, stockQuantity = 4.125,
+                                categoryId = seeded.categoryId, supplierId = seeded.supplierId
+                            ))
+                            val pending = requireNotNull(db.productRemoteRefDao().getByProductId(localId))
+                            check(pending.lastRemoteAppliedAt == null)
+                            androidRemoteId = pending.remoteId
+                            check(catalog.fetchCatalogByIds(emptySet(), emptySet(), setOf(pending.remoteId), fixture.shop.shopId)
+                                .getOrThrow().products.isEmpty())
+                        }
+                    }
+
+                    androidRemoteId?.let { remoteId ->
+                        withDatabase(context) { db ->
+                            phase = "reopen_pending_room"
+                            val pending = requireNotNull(db.productRemoteRefDao().getByRemoteId(remoteId))
+                            check(pending.lastRemoteAppliedAt == null)
+                            val (repository, tracker) = qualifiedRepository(db, reader, scope)
+                            val progress = CatalogSyncProgressReporter { }
+                            phase = "publish_and_reconcile"
+                            val first = tracker.withBusinessDataScopeFlight(fixture.owner, fixture.shop) {
+                                repository.syncCatalogQuickWithEvents(
+                                    catalog, prices, events, fixture.owner, progress, null, fixture.shop
+                                ).getOrThrow()
+                            }
+                            check(!first.priceSyncFailed)
+                            val expectWidening = args.getString("task146ExpectScopeWidening") == "true"
+                            check(first.manualFullSyncRequired == expectWidening)
+                            if (expectWidening) {
+                                phase = "conservative_scope_recovery"
+                                val before = requireNotNull(db.syncRecoveryBaselineDao().get())
+                                val journal = requireNotNull(db.syncRecoveryJournalDao().get())
+                                check(journal.reason == SyncEventApplyStatusReasons.SCOPE_MISMATCH)
+                                check(journal.authorizationMode == SyncRecoveryAuthorizationModes.SAME_SCOPE)
+                                check(first.syncEventsWatermarkBefore == first.syncEventsWatermarkAfter)
+                                recoverRoom(context, db, reader, client, fixture, scope, prepare = false)
+                                val after = requireNotNull(db.syncRecoveryBaselineDao().get())
+                                check(after.generationId != before.generationId)
+                                check(decodeRecoveryCheckpointJson(after.checkpointJson).scope.kind ==
+                                    ShopSyncScopeKinds.AUTHORIZED_SHOP_PLUS_LEGACY)
+                            }
+                            val acknowledged = requireNotNull(db.productRemoteRefDao().getByRemoteId(remoteId))
+                            check(acknowledged.localChangeRevision == acknowledged.lastSyncedLocalRevision)
+                            check(db.productRemoteRefDao().isProductCloudConfirmationCandidate(acknowledged.productId))
+                            val (currentRepository, currentTracker) = qualifiedRepository(db, reader, scope)
+                            val replay = currentTracker.withBusinessDataScopeFlight(fixture.owner, fixture.shop) {
+                                currentRepository.syncCatalogQuickWithEvents(
+                                    catalog, prices, events, fixture.owner, progress, null, fixture.shop
+                                ).getOrThrow()
+                            }
+                            check(!replay.manualFullSyncRequired && !replay.syncEventsGapDetected)
+                            check(replay.pushedProducts == 0 && replay.pushedProductPrices == 0)
+                            phase = "remote_readback"
+                            val row = catalog.fetchCatalogByIds(emptySet(), emptySet(), setOf(remoteId), fixture.shop.shopId)
+                                .getOrThrow().products.single()
+                            check(row.productName == "Android cross-platform" && row.retailPrice == 8711.0)
+                            check(row.stockQuantity == 4.125 && row.supplierId != null && row.categoryId != null)
+                            instrumentation.sendStatus(2, Bundle().apply {
+                                putString("task146AndroidProductId", remoteId)
+                                putString("task146AndroidBarcode", row.barcode)
+                            })
+                        }
+                    }
+                    instrumentation.sendStatus(2, Bundle().apply {
+                        putString("task146LocalSupabase", "PASS")
+                        putBoolean("task146PeerVerified", fixture.peer != null)
+                        putLong("task146ElapsedMs", SystemClock.elapsedRealtime() - fixture.startedAt)
+                    })
+                } finally {
+                    client.close()
+                }
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Throwable) {
+            val code = when (error) {
+                is ProbeFailure -> error.code
+                is ShopSyncContractException -> error.code
+                else -> error.javaClass.simpleName
+            }.takeIf { it.matches(Regex("[A-Za-z0-9_]{1,100}")) } ?: "redacted"
+            throw AssertionError("TASK146 local Supabase phase=$phase code=$code")
+        }
+    }
+
+    private suspend fun recoverRoom(
+        context: T20IsolatedDatabaseContext,
+        db: AppDatabase,
+        reader: SupabaseShopSyncReadRemoteDataSource,
+        client: SupabaseClient,
+        fixture: Fixture,
+        scope: Task126OwnerStoreScope,
+        prepare: Boolean
+    ) {
+        val deviceProvider = DeviceInstallIdProvider(db.syncEventDeviceStateDao())
+        val device = deviceProvider.getOrCreate()
+        val registration = ShopDeviceRegistrationRemoteDataSource(client, deviceProvider)
+        if (prepare) {
+            val now = System.currentTimeMillis()
+            db.syncRecoveryJournalDao().upsert(SyncRecoveryJournal(
+                ownerHash = scope.ownerHash,
+                storeScope = scope.storeId,
+                shopId = fixture.shop.shopId,
+                deviceId = device,
+                authorizationMode = SyncRecoveryAuthorizationModes.MISMATCH_REPLACE_CONFIRMED,
+                phase = SyncRecoveryJournalPhases.REQUIRED,
+                reason = SYNC_RECOVERY_REASON_MISMATCH_REPLACE_CONFIRMED,
+                blockingEventId = null,
+                attemptCount = 0,
+                createdAtMs = now,
+                updatedAtMs = now,
+                nextRetryAtMs = now
+            ))
+        }
+
+        val recovery = ShopSyncRecoveryCoordinator(
+            context, db, DefaultInventoryRepository(db, shopSyncReadRemoteDataSource = reader), reader,
+            registerDeviceForRecovery = { registration.registerShopDeviceForShop(it, "task146-local") },
+            scopeStillValid = { owner, shop ->
+                owner == client.auth.currentUserOrNull()?.id && shop == fixture.shop.shopId
+            },
+            activationBoundary = { it() }
+        ).recover(fixture.owner, fixture.shop, scope)
+        when (recovery) {
+            is ShopSyncRecoveryResult.Activated -> {
+                db.withTransaction {
+                    validateShopSyncActiveReceipt(db, recovery.generationId, recovery.checkpoint)
+                }
+                check(db.syncRecoveryJournalDao().get() == null)
+            }
+            is ShopSyncRecoveryResult.Rejected -> fail(recovery.code)
+            is ShopSyncRecoveryResult.RetryRequired -> fail(recovery.code)
+        }
+    }
+
+    private suspend fun withDatabase(
+        context: T20IsolatedDatabaseContext,
+        block: suspend (AppDatabase) -> Unit
+    ) {
+        val database = Room.databaseBuilder(context, AppDatabase::class.java, "task146-live.db")
+            .addMigrations(*AppDatabase.PRODUCTION_MIGRATIONS.toTypedArray())
+            .build()
+        try {
+            block(database)
+        } finally {
+            database.close()
+        }
+    }
+
+    private suspend fun qualifiedRepository(
+        database: AppDatabase,
+        reader: SupabaseShopSyncReadRemoteDataSource,
+        scope: Task126OwnerStoreScope
+    ): Pair<DefaultInventoryRepository, CatalogSyncStateTracker> {
+        val state = DefaultInventoryRepository(database, shopSyncReadRemoteDataSource = reader)
+            .resolveBusinessDataScope(scope)
+        check(state.status == Task126BusinessDataScopeStatus.READY)
+        val tracker = CatalogSyncStateTracker(state)
+        return DefaultInventoryRepository(database, tracker, reader) to tracker
+    }
+
+    private class Fixture(data: JSONObject) {
+        val startedAt: Long = SystemClock.elapsedRealtime()
+        val url: String = data.getString("url")
+        val anonKey: String = data.getString("anonKey")
+        val email: String = data.getString("email")
+        val password: String = data.getString("password")
+        val owner: String = UUID.fromString(data.getString("owner")).toString()
+        val shop = SelectedShop(
+            UUID.fromString(data.getString("shop")).toString(), null, "Owned TASK-146 test",
+            "shop_owner", "active", true
+        )
+        val foreignShop: String = UUID.fromString(data.getString("foreignShop")).toString()
+        val seedBarcode: String = data.getString("seedBarcode")
+        val seedPrice: Double = data.getDouble("seedPrice")
+        val seedQuantity: Double = data.getDouble("seedQuantity")
+        val peer = data.optJSONObject("peer")?.let(::PeerProduct)
+
+        init {
+            val origin = Uri.parse(url)
+            check(origin.scheme == "http" && origin.host in setOf("127.0.0.1", "10.0.2.2"))
+            check(origin.port in 1024..65535 && origin.userInfo == null && origin.path.isNullOrEmpty())
+            check(origin.query == null && origin.fragment == null && foreignShop != shop.shopId)
+            val jwt = anonKey.split('.')
+            check(anonKey.startsWith("sb_publishable_") ||
+                (jwt.size == 3 && JSONObject(
+                    Base64.decode(jwt[1], Base64.URL_SAFE or Base64.NO_WRAP).decodeToString()
+                ).optString("role") == "anon"))
+        }
+    }
+
+    private class PeerProduct(data: JSONObject) {
+        val barcode: String = data.getString("barcode")
+        val name: String = data.getString("name")
+        val price: Double = data.getDouble("price")
+        val quantity: Double = data.getDouble("quantity")
+    }
+
+    private fun fail(code: String): Nothing = throw ProbeFailure(code)
+    private class ProbeFailure(val code: String) : IllegalStateException()
+}

@@ -33,6 +33,7 @@ import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.jsonObject
@@ -218,8 +219,10 @@ private class SupabaseShopSyncRpcInvoker(
                 observeOrdinaryShopSyncHttpFailure(function,ordinaryObservationStart,response)
             }
             if (!response.status.isSuccess()) {
-                val code = "shop_sync_rpc_http_${response.status.value}"
-                // Keep the public contract diagnostic while retaining structured status/headers for retry policy.
+                val staleScope = function == SHOP_SYNC_EVENT_PAGE_RPC && response.status.value == 500 &&
+                    isShopSyncEventScopeChange(response.bodyAsChannel())
+                val code = if (staleScope) SHOP_SYNC_EVENT_SCOPE_CHANGED else "shop_sync_rpc_http_${response.status.value}"
+                // Preserve status and headers for all generic HTTP failures.
                 throw ShopSyncContractException(code).apply {
                     initCause(io.ktor.client.plugins.ResponseException(response, code))
                 }
@@ -242,6 +245,26 @@ private class SupabaseShopSyncRpcInvoker(
             )
         }
     }
+}
+
+internal const val SHOP_SYNC_EVENT_SCOPE_CHANGED = "shop_sync_event_scope_changed"
+
+internal suspend fun isShopSyncEventScopeChange(channel: ByteReadChannel): Boolean {
+    val body = try {
+        readShopSyncResponseBounded(channel, maximumBytes = 2_048L, maximumHistoryRowBytes = null)
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (_: Exception) {
+        return false
+    }
+    val payload = try {
+        SHOP_SYNC_JSON.parseToJsonElement(body.bytes.decodeToString()).jsonObject
+    } catch (_: IllegalArgumentException) {
+        return false
+    }
+    // SQLSTATE 55000 alone is ambiguous. Keep the error body out of diagnostics.
+    return payload["code"] == JsonPrimitive("55000") &&
+        payload["message"] == JsonPrimitive("shop_sync_recovery_scope_changed")
 }
 
 class SupabaseShopSyncReadRemoteDataSource internal constructor(

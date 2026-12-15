@@ -319,7 +319,7 @@ class ProductImageService internal constructor(
                             }
                         } finally {
                             chunk.forEach { acquisition ->
-                                markProducerCompleted(acquisition)
+                                removeUnobservedDownload(acquisition)
                                 pending.remove(acquisition)
                             }
                         }
@@ -339,7 +339,7 @@ class ProductImageService internal constructor(
                     acquisition.entry.deferred.completeExceptionally(error)
                 }
             } finally {
-                pending.forEach { markProducerCompleted(it) }
+                pending.forEach { removeUnobservedDownload(it) }
             }
         }
     }
@@ -639,21 +639,19 @@ class ProductImageService internal constructor(
             val current = inFlightDownloads[acquisition.miss.reference]
             if (current === acquisition.entry) {
                 current.waiters = (current.waiters - 1).coerceAtLeast(0)
-            }
-            if (current === acquisition.entry && current.producerCompleted && current.waiters == 0) {
-                inFlightDownloads.remove(acquisition.miss.reference)
+                // Awaiters can resume before the enclosing chunk finishes.
+                if (current.waiters == 0 && current.deferred.isCompleted) {
+                    inFlightDownloads.remove(acquisition.miss.reference)
+                }
             }
         }
     }
 
-    private suspend fun markProducerCompleted(acquisition: DownloadAcquisition) {
+    private suspend fun removeUnobservedDownload(acquisition: DownloadAcquisition) {
         inFlightMutex.withLock {
             val current = inFlightDownloads[acquisition.miss.reference]
-            if (current === acquisition.entry) {
-                current.producerCompleted = true
-                if (current.waiters == 0) {
-                    inFlightDownloads.remove(acquisition.miss.reference)
-                }
+            if (current === acquisition.entry && current.waiters == 0) {
+                inFlightDownloads.remove(acquisition.miss.reference)
             }
         }
     }
@@ -1220,8 +1218,7 @@ class ProductImageService internal constructor(
 
     private data class InFlightDownload(
         val deferred: CompletableDeferred<ByteArray>,
-        var waiters: Int,
-        var producerCompleted: Boolean = false
+        var waiters: Int
     )
 
     private data object ProductImageNotFoundException : Exception()

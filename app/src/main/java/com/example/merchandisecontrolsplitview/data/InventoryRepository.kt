@@ -5646,9 +5646,44 @@ class DefaultInventoryRepository(
                             ownerHash = task126OwnerHash(ownerUserId),
                             storeScope = Task126OwnerStoreScope.normalizedStoreId(storeScope)
                         ) == null) {
-                        ordinaryNoEventPreflight(reader, ownerUserId, shopId, deviceId, baseline, watermark) {
-                            requireCapturedOrdinaryNoWorkPublication(ownerUserId, storeScope,
-                                capturedBaseline, capturedBinding, capturedDevice, capturedWatermark)
+                        try {
+                            ordinaryNoEventPreflight(reader, ownerUserId, shopId, deviceId, baseline, watermark) {
+                                requireCapturedOrdinaryNoWorkPublication(ownerUserId, storeScope,
+                                    capturedBaseline, capturedBinding, capturedDevice, capturedWatermark)
+                            }
+                        } catch (failure: ShopSyncContractException) {
+                            val previousScope = baseline.scope
+                            if (failure.code != SHOP_SYNC_EVENT_SCOPE_CHANGED ||
+                                previousScope.kind != ShopSyncScopeKinds.LEGACY_OWNER_BRIDGE ||
+                                previousScope.accountKey == null || previousScope.legacyOwnerKey == null
+                            ) throw failure
+                            // A first shop-owned row can widen the catalog while the owner, shop,
+                            // device and legacy mapping stay the same. Never apply under the old fence.
+                            val fresh = businessScopedRemoteCall {
+                                reader.checkpoint(ShopSyncRpcContext(ownerUserId, shopId, deviceId))
+                            }.getOrThrow()
+                            val widened = previousScope.copy(
+                                kind = ShopSyncScopeKinds.AUTHORIZED_SHOP_PLUS_LEGACY,
+                                key = fresh.scope.key
+                            )
+                            if (fresh.shopId != baseline.shopId || fresh.scope != widened ||
+                                fresh.scope.key == previousScope.key ||
+                                fresh.integrity.totalViolationCount != 0L ||
+                                parseShopSyncMaxEventId(fresh.syncEvents.maxId) < watermark
+                            ) throw failure
+                            db.withTransaction {
+                                requireCapturedOrdinaryNoWorkPublication(ownerUserId, storeScope,
+                                    capturedBaseline, capturedBinding, capturedDevice, capturedWatermark)
+                                recordShopSyncRecoveryRequiredWithoutEvent(ownerUserId, storeScope,
+                                    shopId, deviceId, SyncEventApplyStatusReasons.SCOPE_MISMATCH)
+                            }
+                            return SyncEventDrainResult(
+                                fetched = 0, processed = 0, skippedSelf = 0, skippedDirtyLocal = 0,
+                                watermarkBefore = watermarkBefore, watermarkAfter = watermark,
+                                targetedProductsFetched = 0, targetedPricesFetched = 0, targetedHistoryFetched = 0,
+                                remoteUpdatesApplied = 0, remoteHistoryUpdatesApplied = 0, tooLarge = false,
+                                gapDetected = true, manualFullSyncRequired = true
+                            )
                         }
                     } else null
                     if (noEvent != null) {
