@@ -4795,6 +4795,10 @@
         },
         {
           "classname": "com.example.merchandisecontrolsplitview.data.SupabaseShopSyncReadRemoteDataSourceTest",
+          "name": "onlyExactBoundedShopScopeErrorMatchesOldFence"
+        },
+        {
+          "classname": "com.example.merchandisecontrolsplitview.data.SupabaseShopSyncReadRemoteDataSourceTest",
           "name": "ordinaryAdvancedMarkerIsValidHintAcrossNonconsecutiveCanonicalIds"
         },
         {
@@ -7638,7 +7642,7 @@
           "name": "visible summaries continue beyond one hundred without duplicate reload"
         }
       ],
-      "total": 1846,
+      "total": 1847,
       "class_count": 111,
       "allowed_skips": [
         {

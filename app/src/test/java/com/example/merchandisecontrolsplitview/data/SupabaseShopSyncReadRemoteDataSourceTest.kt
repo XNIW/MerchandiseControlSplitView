@@ -12,6 +12,7 @@ import io.github.jan.supabase.logging.LogLevel
 import io.github.jan.supabase.postgrest.Postgrest
 import io.ktor.client.engine.okhttp.OkHttp
 import io.ktor.http.ContentType
+import io.ktor.utils.io.ByteReadChannel
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.ResponseBody.Companion.toResponseBody
 import java.net.ServerSocket
@@ -52,6 +53,22 @@ import org.junit.Test
  */
 class SupabaseShopSyncReadRemoteDataSourceTest {
     private val WIRE_PRIVATE_MARKER = "synthetic-wire-private-response"
+
+    @Test
+    fun onlyExactBoundedShopScopeErrorMatchesOldFence() = runTest {
+        val scopeChanged = """{"code":"55000","message":"shop_sync_recovery_scope_changed"}"""
+        assertTrue(isShopSyncEventScopeChange(ByteReadChannel(scopeChanged.encodeToByteArray())))
+        val unrelatedBodies = listOf(
+            scopeChanged.replace("55000", "57014"),
+            scopeChanged.replace("recovery_scope_changed", "checkpoint_required"),
+            scopeChanged.replace("\"55000\"", "55000"),
+            scopeChanged + " ".repeat(2048),
+            "upstream timeout"
+        )
+        for (body in unrelatedBodies) {
+            assertFalse(isShopSyncEventScopeChange(ByteReadChannel(body.encodeToByteArray())))
+        }
+    }
 
     @Test
     fun actualCheckpointInvokerRetains429CategoryAndRetryAfterWithoutNetwork() = runBlocking {
