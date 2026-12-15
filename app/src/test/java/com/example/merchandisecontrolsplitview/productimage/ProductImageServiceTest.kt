@@ -172,6 +172,48 @@ class ProductImageServiceTest {
     }
 
     @Test
+    fun `viewer loads a scoped image from network and disk cache`() = runTest {
+        val viewer = selectedShop().copy(role = "viewer", canWrite = false)
+        val remote = FakeProductImageRemote(accountScope, jpegBytes())
+        val versionId = uuid(5_103)
+        val productId = insertProduct(5_103, versionId)
+        val service = service(remote, selectedShop = viewer, businessDataScopeRuntimeGuard = readyBusinessScopeTracker(viewer))
+
+        val first = service.load(productId, ProductImageVariant.THUMB) as ProductImageLoadResult.Ready
+        service.trimMemory()
+        val second = service.load(productId, ProductImageVariant.THUMB) as ProductImageLoadResult.Ready
+
+        assertEquals(ProductImageLoadSource.NETWORK, first.source)
+        assertEquals(ProductImageLoadSource.CACHE, second.source)
+        assertEquals(versionId, second.versionId)
+        assertArrayEquals(first.bytes, second.bytes)
+        assertEquals(1, remote.readCalls)
+        assertEquals(1, remote.downloadCalls.get())
+    }
+
+    @Test
+    fun `viewer cannot upload or remove an image`() = runTest {
+        val viewer = selectedShop().copy(role = "viewer", canWrite = false)
+        val processor = mockk<ProductImageProcessor>()
+        val remote = FakeProductImageRemote(accountScope, jpegBytes())
+        val versionId = uuid(5_104)
+        val productId = insertProduct(5_104, versionId)
+        val service = service(remote, processor, selectedShop = viewer, businessDataScopeRuntimeGuard = readyBusinessScopeTracker(viewer))
+
+        assertFalse(service.canWriteNow())
+        val upload = runCatching { service.upload(productId, Uri.EMPTY) }.exceptionOrNull() as ProductImageException
+        val remove = runCatching { service.remove(productId) }.exceptionOrNull() as ProductImageException
+        assertEquals("image_request_failed", upload.code)
+        assertEquals("image_request_failed", remove.code)
+        coVerify(exactly = 0) { processor.prepare(any(), any()) }
+        assertEquals(0, remote.intentCalls)
+        assertEquals(0, remote.uploadCalls)
+        assertEquals(0, remote.finalizeCalls)
+        assertEquals(0, remote.removeCalls)
+        assertEquals(versionId, database.productDao().getById(productId)?.primaryImageVersionId)
+    }
+
+    @Test
     fun `scope discovery during create intent stops every later image mutation`() = runTest {
         val prepared = preparedImage()
         val processor = mockk<ProductImageProcessor>()
@@ -660,7 +702,7 @@ class ProductImageServiceTest {
             readGate = gate,
             readEntered = entered
         ).apply { nonCancellableReadGates = true }
-        var currentShop: SelectedShop? = selectedShop()
+        var currentShop: SelectedShop? = selectedShop().copy(role = "viewer", canWrite = false)
         val originalShop = requireNotNull(currentShop)
         val tracker = readyBusinessScopeTracker(originalShop)
         val versionId = uuid(5_101)

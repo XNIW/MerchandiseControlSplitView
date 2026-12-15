@@ -5742,6 +5742,14 @@
           "name": "valid signed url lease is reused after byte cache eviction"
         },
         {
+          "classname": "com.example.merchandisecontrolsplitview.productimage.ProductImageServiceTest",
+          "name": "viewer cannot upload or remove an image"
+        },
+        {
+          "classname": "com.example.merchandisecontrolsplitview.productimage.ProductImageServiceTest",
+          "name": "viewer loads a scoped image from network and disk cache"
+        },
+        {
           "classname": "com.example.merchandisecontrolsplitview.productimage.ProductImageSharedContractTest",
           "name": "common fixtures freeze API domain and JPEG policy"
         },
@@ -7642,7 +7650,7 @@
           "name": "visible summaries continue beyond one hundred without duplicate reload"
         }
       ],
-      "total": 1847,
+      "total": 1849,
       "class_count": 111,
       "allowed_skips": [
         {

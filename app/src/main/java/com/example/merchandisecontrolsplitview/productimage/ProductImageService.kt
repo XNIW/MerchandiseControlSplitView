@@ -1145,13 +1145,13 @@ class ProductImageService internal constructor(
         )
     }
 
-    private fun ensureContextStillCurrent(operation: OperationContext) {
+    private fun ensureContextStillCurrent(operation: OperationContext, requireWrite: Boolean) {
         val currentAccountId = accountIdProvider()
         val currentShop = selectedShopProvider()
         if (
             currentAccountId != operation.accountId ||
             currentShop?.shopId != operation.shop.shopId ||
-            !currentShop.canWrite ||
+            (requireWrite && !currentShop.canWrite) ||
             !businessDataScopeAllowed(currentAccountId, currentShop)
         ) {
             throw ProductImageException("image_account_changed")
@@ -1161,14 +1161,14 @@ class ProductImageService internal constructor(
     private suspend fun requireOperationCurrent(operation: OperationContext) {
         currentCoroutineContext().ensureActive()
         businessDataScopeRuntimeGuard.requireCurrentBusinessDataScope()
-        ensureContextStillCurrent(operation)
+        ensureContextStillCurrent(operation, requireWrite = true)
     }
 
     private suspend fun requireReadOperationCurrent(operation: OperationContext) {
         currentCoroutineContext().ensureActive()
         businessDataScopeRuntimeGuard.requireCurrentBusinessDataScope()
         if (!operation.boundCacheRead) {
-            ensureContextStillCurrent(operation)
+            ensureContextStillCurrent(operation, requireWrite = false)
             return
         }
         if (accountIdProvider() != operation.accountId ||
