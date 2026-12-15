@@ -290,34 +290,6 @@ class Task146LocalSupabaseDeviceTest {
             before.retailPrice == expected.price && before.stockQuantity == expected.quantity &&
             instant(v0) == instant(target.updatedAt), "reconnect_initial_remote_mismatch")
 
-        val ownedApp = object : MerchandiseControlApplication() {
-            fun attach() = attachBaseContext(context)
-        }.apply { attach() }
-        val appClass = MerchandiseControlApplication::class.java
-        fun install(name: String, value: Any) {
-            appClass.getDeclaredField(name).apply { isAccessible = true }.set(ownedApp, lazyOf(value))
-        }
-        install("database\$delegate", database)
-        install("supabaseClient\$delegate", client)
-        fun invoke(name: String) {
-            appClass.getDeclaredMethod(name).apply { isAccessible = true }.invoke(ownedApp)
-        }
-        val appScope = appClass.getDeclaredField("appScope").apply { isAccessible = true }.get(ownedApp) as CoroutineScope
-        val auth = ownedApp.authManager
-        val tracker = ownedApp.catalogSyncStateTracker
-        val repository = ownedApp.repository
-        val connectivity = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-        fun validatedNetwork(): Boolean {
-            val network = connectivity.activeNetwork ?: return false
-            val capability = connectivity.getNetworkCapabilities(network) ?: return false
-            return capability.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
-                capability.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
-        }
-
-        suspend fun awaitNetwork(expectedOnline: Boolean) = withTimeout(75_000L) {
-            while (tracker.networkAvailable.value != expectedOnline || validatedNetwork() != expectedOnline) delay(100)
-        }
-
         val ref = database.productRemoteRefDao().getByRemoteId(id) ?: fail("reconnect_initial_ref_missing")
         val local = database.productDao().getById(ref.productId) ?: fail("reconnect_initial_room_missing")
         probe(local.productName == expected.name && local.retailPrice == expected.price &&
@@ -325,9 +297,39 @@ class Task146LocalSupabaseDeviceTest {
         val cursor = database.syncEventWatermarkDao()
         val ledger = database.syncEventApplyStatusDao()
         val baseline = database.syncRecoveryBaselineDao().get() ?: fail("reconnect_baseline_missing")
+
+        val ownedApp = object : MerchandiseControlApplication() {
+            fun attach() = attachBaseContext(context)
+        }.apply { attach() }
+        val appClass = MerchandiseControlApplication::class.java
+        fun install(name: String, value: Any) {
+            appClass.getDeclaredField(name).apply { isAccessible = true }.set(ownedApp, lazyOf(value))
+        }
+        fun invoke(name: String) {
+            appClass.getDeclaredMethod(name).apply { isAccessible = true }.invoke(ownedApp)
+        }
+        val appScope = appClass.getDeclaredField("appScope").apply { isAccessible = true }.get(ownedApp) as CoroutineScope
+        var authManager: SupabaseAuthManager? = null
         var catalogCoordinator: CatalogAutoSyncCoordinator? = null
         var historyCoordinator: HistorySessionPushCoordinator? = null
+        var registrationStarted = false
         try {
+            install("database\$delegate", database)
+            install("supabaseClient\$delegate", client)
+            val auth = ownedApp.authManager.also { authManager = it }
+            val tracker = ownedApp.catalogSyncStateTracker
+            val repository = ownedApp.repository
+            val connectivity = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            fun validatedNetwork(): Boolean {
+                val network = connectivity.activeNetwork ?: return false
+                val capability = connectivity.getNetworkCapabilities(network) ?: return false
+                return capability.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                    capability.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+            }
+
+            suspend fun awaitNetwork(expectedOnline: Boolean) = withTimeout(75_000L) {
+                while (tracker.networkAvailable.value != expectedOnline || validatedNetwork() != expectedOnline) delay(100)
+            }
             auth.restoreSession()
             withTimeout(25_000L) {
                 while ((auth.state.value as? AuthState.SignedIn)?.userId != fixture.owner) delay(100)
@@ -339,13 +341,14 @@ class Task146LocalSupabaseDeviceTest {
             val bound = repository.resolveBusinessDataScope(scope)
             tracker.updateBusinessDataScopeState(bound)
             probe(tracker.allowsBusinessDataScope(fixture.owner, shopContext.selectedShop), "reconnect_scope_not_ready")
+            // Own both authorities before a concurrent system callback can start them.
+            // Their initial auth signals are settled before we publish the offline barrier.
+            historyCoordinator = ownedApp.historySessionPushCoordinator
+            catalogCoordinator = ownedApp.catalogAutoSyncCoordinator
+            registrationStarted = true
             instrumentation.runOnMainSync { invoke("registerNetworkAutoSyncTrigger") }
             awaitNetwork(true)
 
-            // Create the real coordinators before the offline window. This keeps their
-            // initial auth signals separate from the network trigger being observed.
-            historyCoordinator = ownedApp.historySessionPushCoordinator
-            catalogCoordinator = ownedApp.catalogAutoSyncCoordinator
             // Establish the real device heartbeat while online, before the phase
             // where the network callback will carry the only new catalog event.
             val prime = appClass.getDeclaredMethod(
@@ -397,11 +400,16 @@ class Task146LocalSupabaseDeviceTest {
             return ready.put("after", finalCursor).put("eventId", eventId)
                 .put("finalUpdatedAt", v1).put("productName", winningName)
         } finally {
-            instrumentation.runOnMainSync { invoke("unregisterNetworkAutoSyncTrigger") }
-            catalogCoordinator?.shutdown()
-            historyCoordinator?.shutdown()
-            auth.shutdown()
-            appScope.cancel()
+            try {
+                if (registrationStarted) {
+                    instrumentation.runOnMainSync { invoke("unregisterNetworkAutoSyncTrigger") }
+                }
+            } finally {
+                catalogCoordinator?.shutdown()
+                historyCoordinator?.shutdown()
+                authManager?.shutdown()
+                appScope.cancel()
+            }
         }
     }
 
