@@ -192,6 +192,14 @@
         },
         {
           "classname": "com.example.merchandisecontrolsplitview.data.SupabaseAuthLifecycleTest",
+          "name": "cold SDK restore does not treat unreadable storage as absent"
+        },
+        {
+          "classname": "com.example.merchandisecontrolsplitview.data.SupabaseAuthLifecycleTest",
+          "name": "cold SDK restore with verified empty storage publishes signed out"
+        },
+        {
+          "classname": "com.example.merchandisecontrolsplitview.data.SupabaseAuthLifecycleTest",
           "name": "late direct SDK refresh after logout without new login stays signed out"
         },
         {
@@ -247,7 +255,7 @@
           "name": "ownedApplicationBootstrapUsesRealSdkMainLifecycleAndDrainsAllOwnedScopes"
         }
       ],
-      "total": 59,
+      "total": 61,
       "class_count": 5,
       "allowed_skips": []
     },
@@ -4471,6 +4479,14 @@
         },
         {
           "classname": "com.example.merchandisecontrolsplitview.data.SupabaseAuthLifecycleTest",
+          "name": "cold SDK restore does not treat unreadable storage as absent"
+        },
+        {
+          "classname": "com.example.merchandisecontrolsplitview.data.SupabaseAuthLifecycleTest",
+          "name": "cold SDK restore with verified empty storage publishes signed out"
+        },
+        {
+          "classname": "com.example.merchandisecontrolsplitview.data.SupabaseAuthLifecycleTest",
           "name": "late direct SDK refresh after logout without new login stays signed out"
         },
         {
@@ -7650,7 +7666,7 @@
           "name": "visible summaries continue beyond one hundred without duplicate reload"
         }
       ],
-      "total": 1849,
+      "total": 1851,
       "class_count": 111,
       "allowed_skips": [
         {

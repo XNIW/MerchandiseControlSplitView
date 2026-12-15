@@ -59,9 +59,10 @@ internal class GenerationOwnedSupabaseClient(
 ) : SupabaseClient {
     private enum class Mode { CONSTRUCTING, ACTIVE, TRANSITION, FAILED, CLOSED }
 
-    private class Generation {
+    private class Generation(val initialStartup: Boolean) {
         var client: SupabaseClient? = null
         var relay: Job? = null
+        var storageConfirmedEmpty = false
         var retired = false
         var closed = false
     }
@@ -81,7 +82,7 @@ internal class GenerationOwnedSupabaseClient(
         get() = synchronized(stateLock) { localSessionCleared }
 
     init {
-        installGeneration()
+        installGeneration(initialStartup = true)
     }
 
     /** A single snapshot is used throughout each operation, including cached API construction. */
@@ -227,8 +228,8 @@ internal class GenerationOwnedSupabaseClient(
         outgoing.closed = true
     }
 
-    private fun installGeneration() {
-        val incoming = Generation()
+    private fun installGeneration(initialStartup: Boolean = false) {
+        val incoming = Generation(initialStartup)
         synchronized(stateLock) {
             if (mode == Mode.CLOSED) throw SupabaseClientLifecycleException()
             // Auth initialization can read/save storage while the SDK constructor is running.
@@ -247,12 +248,19 @@ internal class GenerationOwnedSupabaseClient(
         synchronized(stateLock) {
             incoming.client = client
             mode = Mode.ACTIVE
+            if (incoming.storageConfirmedEmpty && mutableSessionStatus.value is SessionStatus.Initializing) {
+                mutableSessionStatus.value = SessionStatus.NotAuthenticated()
+            }
         }
         val relay = scope.launch(start = CoroutineStart.LAZY) {
             client.auth.sessionStatus.collect { status ->
                 synchronized(stateLock) {
                     if (generation === incoming && !incoming.retired && mode == Mode.ACTIVE) {
-                        mutableSessionStatus.value = status
+                        // SDK 3.6 leaves its initial status in place after an empty storage load.
+                        // Keep the checked local absence until the SDK publishes another state.
+                        if (status !is SessionStatus.Initializing || !incoming.storageConfirmedEmpty) {
+                            mutableSessionStatus.value = status
+                        }
                     }
                 }
             }
@@ -271,8 +279,31 @@ internal class GenerationOwnedSupabaseClient(
     private inner class SessionLease(private val lease: Generation) : SessionManager {
         override suspend fun saveSession(session: UserSession) = storageMutex.withLock {
             requireCurrentLease(lease)
-            synchronized(stateLock) { localSessionCleared = false }
+            synchronized(stateLock) {
+                localSessionCleared = false
+                lease.storageConfirmedEmpty = false
+            }
             sessionManager.saveSession(session)
+        }
+
+        private suspend fun publishVerifiedStorageAbsence() {
+            if (!lease.initialStartup) return
+            val absent = try {
+                !isSessionStored()
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                false
+            }
+            if (!absent) return
+            synchronized(stateLock) {
+                if (generation === lease && !lease.retired) {
+                    lease.storageConfirmedEmpty = true
+                    if (mode == Mode.ACTIVE && mutableSessionStatus.value is SessionStatus.Initializing) {
+                        mutableSessionStatus.value = SessionStatus.NotAuthenticated()
+                    }
+                }
+            }
         }
 
         override suspend fun loadSession(): UserSession {
@@ -282,7 +313,14 @@ internal class GenerationOwnedSupabaseClient(
                     observation?.lockAcquired()
                     requireCurrentLease(lease)
                     observation?.delegateStartedAfterOriginalLeaseGuard()
-                    val session = sessionManager.loadSession()
+                    val session = try {
+                        sessionManager.loadSession()
+                    } catch (error: CancellationException) {
+                        throw error
+                    } catch (error: Exception) {
+                        publishVerifiedStorageAbsence()
+                        throw error
+                    }
                     observation?.delegateReturned(session)
                     session
                 }
