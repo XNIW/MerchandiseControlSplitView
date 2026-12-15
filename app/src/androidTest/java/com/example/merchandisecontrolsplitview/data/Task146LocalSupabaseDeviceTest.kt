@@ -48,13 +48,16 @@ class Task146LocalSupabaseDeviceTest {
         val runId = args.getString("task146RunId").orEmpty()
         check(Regex("[a-z0-9-]{1,24}").matches(runId))
         val expectAdminTombstone = args.getString("task146AdminTombstone") == "true"
-        check(!expectAdminTombstone || args.getString("task146ReadOnly") == "true")
+        val expectConditionalConflict = args.getString("task146ConditionalConflict") == "true"
+        check(!expectAdminTombstone || !expectConditionalConflict)
+        check(!(expectAdminTombstone || expectConditionalConflict) ||
+            args.getString("task146ReadOnly") == "true")
         val secretInput = File(target.filesDir, "task146-supabase-$runId.json")
         val runRoot = File(target.cacheDir, "task146-supabase-${UUID.randomUUID()}")
         val context = T20IsolatedDatabaseContext(target, runRoot)
         var phase = "fixture"
         try {
-            withTimeout(if (expectAdminTombstone) 420_000L else 150_000L) {
+            withTimeout(if (expectAdminTombstone || expectConditionalConflict) 540_000L else 150_000L) {
                 val fixture = try {
                     Fixture(JSONObject(secretInput.readText()))
                 } finally {
@@ -81,6 +84,16 @@ class Task146LocalSupabaseDeviceTest {
                     check(client.auth.currentUserOrNull()?.id == fixture.owner)
                     val reader = SupabaseShopSyncReadRemoteDataSource(client)
                     val catalog = SupabaseCatalogRemoteDataSource(client)
+                    if (expectConditionalConflict) {
+                        phase = "native_conditional_conflict"
+                        val control = File(target.filesDir, "task146-conflict-$runId")
+                        val observed = verifyNativeConditionalConflict(catalog, fixture, control)
+                        instrumentation.sendStatus(2, Bundle().apply {
+                            putString("task146ConditionalConflict", "PASS")
+                            putString("task146ConditionalConflictResult", observed.toString())
+                        })
+                        return@withTimeout
+                    }
                     val prices = SupabaseProductPriceRemoteDataSource(client)
                     val events = SupabaseSyncEventRemoteDataSource(client)
                     val scope = task126ActiveOwnerStoreScope(fixture.owner, fixture.shop)
@@ -206,6 +219,74 @@ class Task146LocalSupabaseDeviceTest {
             }.takeIf { it.matches(Regex("[A-Za-z0-9_]{1,100}")) } ?: "redacted"
             throw AssertionError("TASK146 local Supabase phase=$phase code=$code")
         }
+    }
+
+    private suspend fun verifyNativeConditionalConflict(
+        catalog: SupabaseCatalogRemoteDataSource,
+        fixture: Fixture,
+        control: File
+    ): JSONObject {
+        val conflict = fixture.conditionalConflict ?: fail("conflict_fixture_missing")
+        val id = conflict.productId
+        val product = conflict.product
+        val shopId = fixture.shop.shopId
+        probe(product.barcode.startsWith("ECO1215-NATIVE-CONFLICT-") && product.barcode != fixture.seedBarcode,
+            "conflict_target_invalid")
+
+        fun instant(text: String) = OffsetDateTime.parse(text).toInstant()
+        suspend fun fetch() = catalog.fetchCatalogByIds(emptySet(), emptySet(), setOf(id), shopId)
+            .getOrThrow().products.singleOrNull() ?: fail("conflict_target_missing")
+
+        fun publish(name: String, data: JSONObject) {
+            val marker = File(control.path + "-$name.json")
+            val pending = File(marker.path + ".pending")
+            probe(!marker.exists() && pending.createNewFile(), "conflict_marker_exists")
+            pending.writeText(data.toString())
+            probe(pending.renameTo(marker), "conflict_marker_publication_failed")
+        }
+
+        suspend fun await(name: String): JSONObject = withTimeout(240_000L) {
+            val marker = File(control.path + "-$name.json")
+            while (!marker.isFile) delay(200)
+            JSONObject(marker.readText()).also { probe(marker.delete(), "conflict_marker_cleanup_failed") }
+        }
+
+        fun revision(row: InventoryProductRow) = JSONObject().put("productId", row.id)
+            .put("updatedAt", row.updatedAt).put("productName", row.productName)
+
+        val before = fetch()
+        val v0 = before.updatedAt ?: fail("conflict_initial_version_missing")
+        probe(before.id == id && before.ownerUserId == fixture.owner && before.shopId == shopId &&
+            before.deletedAt == null && before.barcode == product.barcode && before.productName == product.name &&
+            before.retailPrice == product.price && before.stockQuantity == product.quantity &&
+            instant(v0) == instant(conflict.updatedAt), "conflict_initial_row_mismatch")
+        publish("android-ready", revision(before))
+
+        val iosReady = await("ios-ready")
+        probe(iosReady.getString("productId") == id && iosReady.getString("productName") == product.name &&
+            instant(iosReady.getString("updatedAt")) == instant(v0), "conflict_ios_initial_version_mismatch")
+
+        val winningName = "Android conditional winner"
+        val committed = catalog.patchProductConditionally(
+            id, fixture.owner, shopId,
+            InventoryProductPatch(setOf("productname"), productName = winningName),
+            expectedUpdatedAt = v0, expectedDeletedAt = before.deletedAt
+        ).getOrThrow().singleOrNull() ?: fail("conflict_android_affected_rows_not_one")
+        val v1 = committed.updatedAt ?: fail("conflict_committed_version_missing")
+        probe(committed.productName == winningName && instant(v1) > instant(v0) &&
+            committed.copy(productName = before.productName, updatedAt = v0) == before,
+            "conflict_android_committed_row_mismatch")
+        publish("android-committed", revision(committed))
+
+        val rejected = await("ios-rejected")
+        probe(rejected.getString("productId") == id && rejected.getInt("affectedRows") == 0 &&
+            instant(rejected.getString("attemptedUpdatedAt")) == instant(v0) &&
+            instant(rejected.getString("updatedAt")) == instant(v1) &&
+            rejected.getString("productName") == winningName, "conflict_ios_rejection_mismatch")
+        val after = fetch()
+        probe(after == committed, "conflict_final_android_readback_mismatch")
+        return revision(after).put("initialUpdatedAt", v0).put("androidAffectedRows", 1)
+            .put("iosAffectedRows", rejected.getInt("affectedRows"))
     }
 
     private suspend fun verifyAdminTombstone(
@@ -385,6 +466,7 @@ class Task146LocalSupabaseDeviceTest {
         val seedQuantity: Double = data.getDouble("seedQuantity")
         val peer = data.optJSONObject("peer")?.let(::PeerProduct)
         val adminTombstone = data.optJSONObject("adminTombstone")?.let(::AdminTombstoneProduct)
+        val conditionalConflict = data.optJSONObject("conditionalConflict")?.let(::ConditionalConflictProduct)
 
         init {
             val origin = Uri.parse(url)
@@ -409,6 +491,12 @@ class Task146LocalSupabaseDeviceTest {
     private class AdminTombstoneProduct(data: JSONObject) {
         val productId = UUID.fromString(data.getString("productId")).toString()
         val product = PeerProduct(data)
+    }
+
+    private class ConditionalConflictProduct(data: JSONObject) {
+        val productId = UUID.fromString(data.getString("productId")).toString()
+        val product = PeerProduct(data)
+        val updatedAt: String = data.getString("updatedAt")
     }
 
     private fun probe(condition: Boolean, code: String) {
