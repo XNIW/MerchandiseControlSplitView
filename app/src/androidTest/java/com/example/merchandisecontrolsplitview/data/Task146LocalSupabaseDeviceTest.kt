@@ -1,6 +1,10 @@
 package com.example.merchandisecontrolsplitview.data
 
 import android.app.Application
+import android.app.Instrumentation
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Bundle
 import android.os.SystemClock
@@ -9,6 +13,7 @@ import androidx.room.Room
 import androidx.room.withTransaction
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import com.example.merchandisecontrolsplitview.MerchandiseControlApplication
 import io.github.jan.supabase.SupabaseClient
 import io.github.jan.supabase.annotations.SupabaseInternal
 import io.github.jan.supabase.auth.Auth
@@ -24,6 +29,8 @@ import java.time.OffsetDateTime
 import java.util.UUID
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -49,15 +56,16 @@ class Task146LocalSupabaseDeviceTest {
         check(Regex("[a-z0-9-]{1,24}").matches(runId))
         val expectAdminTombstone = args.getString("task146AdminTombstone") == "true"
         val expectConditionalConflict = args.getString("task146ConditionalConflict") == "true"
-        check(!expectAdminTombstone || !expectConditionalConflict)
-        check(!(expectAdminTombstone || expectConditionalConflict) ||
-            args.getString("task146ReadOnly") == "true")
+        val expectNetworkReconnect = args.getString("task146NetworkReconnect") == "true"
+        val specialized = listOf(expectAdminTombstone, expectConditionalConflict, expectNetworkReconnect).count { it }
+        check(specialized < 2)
+        check(specialized == 0 || args.getString("task146ReadOnly") == "true")
         val secretInput = File(target.filesDir, "task146-supabase-$runId.json")
         val runRoot = File(target.cacheDir, "task146-supabase-${UUID.randomUUID()}")
         val context = T20IsolatedDatabaseContext(target, runRoot)
         var phase = "fixture"
         val timeoutMillis = when {
-            expectConditionalConflict -> 540_000L
+            expectConditionalConflict || expectNetworkReconnect -> 540_000L
             expectAdminTombstone -> 420_000L
             else -> 150_000L
         }
@@ -73,7 +81,7 @@ class Task146LocalSupabaseDeviceTest {
                     requestTimeout = 12.seconds
                     install(Auth) {
                         autoLoadFromStorage = false
-                        autoSaveToStorage = false
+                        autoSaveToStorage = expectNetworkReconnect
                         autoSetupPlatform = false
                         sessionManager = MemorySessionManager()
                         codeVerifierCache = MemoryCodeVerifierCache()
@@ -89,6 +97,22 @@ class Task146LocalSupabaseDeviceTest {
                     check(client.auth.currentUserOrNull()?.id == fixture.owner)
                     val reader = SupabaseShopSyncReadRemoteDataSource(client)
                     val catalog = SupabaseCatalogRemoteDataSource(client)
+                    if (expectNetworkReconnect) {
+                        phase = "network_reconnect"
+                        val observed = withDatabase(context) { db ->
+                            val scope = task126ActiveOwnerStoreScope(fixture.owner, fixture.shop)
+                            recoverRoom(context, db, reader, client, fixture, scope, prepare = true)
+                            verifyValidatedNetworkReconnect(
+                                instrumentation, context, fixture, client, catalog, db, scope,
+                                File(target.filesDir, "task146-reconnect-$runId")
+                            )
+                        }
+                        instrumentation.sendStatus(2, Bundle().apply {
+                            putString("task146NetworkReconnectRoom", "PASS")
+                            putString("task146NetworkReconnectResult", observed.toString())
+                        })
+                        return@withTimeout
+                    }
                     if (expectConditionalConflict) {
                         phase = "native_conditional_conflict"
                         val control = File(target.filesDir, "task146-conflict-$runId")
@@ -223,6 +247,161 @@ class Task146LocalSupabaseDeviceTest {
                 else -> error.javaClass.simpleName
             }.takeIf { it.matches(Regex("[A-Za-z0-9_]{1,100}")) } ?: "redacted"
             throw AssertionError("TASK146 local Supabase phase=$phase code=$code")
+        }
+    }
+
+    private suspend fun verifyValidatedNetworkReconnect(
+        instrumentation: Instrumentation,
+        context: T20IsolatedDatabaseContext,
+        fixture: Fixture,
+        client: SupabaseClient,
+        catalog: SupabaseCatalogRemoteDataSource,
+        database: AppDatabase,
+        scope: Task126OwnerStoreScope,
+        control: File
+    ): JSONObject {
+        val target = fixture.networkReconnect ?: fail("reconnect_fixture_missing")
+        val id = target.productId
+        val expected = target.product
+        val shopId = fixture.shop.shopId
+        probe(expected.barcode.startsWith("ECO-RECONNECT-ANDROID-") && expected.barcode != fixture.seedBarcode,
+            "reconnect_target_invalid")
+
+        fun instant(text: String) = OffsetDateTime.parse(text).toInstant()
+        suspend fun fetch() = catalog.fetchCatalogByIds(emptySet(), emptySet(), setOf(id), shopId)
+            .getOrThrow().products.singleOrNull() ?: fail("reconnect_target_missing")
+        fun publish(name: String, data: JSONObject) {
+            val marker = File(control.path + "-$name.json")
+            val pending = File(marker.path + ".pending")
+            probe(!marker.exists() && pending.createNewFile(), "reconnect_marker_exists")
+            pending.writeText(data.toString())
+            probe(pending.renameTo(marker), "reconnect_marker_publication_failed")
+        }
+        suspend fun await(name: String): JSONObject = withTimeout(240_000L) {
+            val marker = File(control.path + "-$name.json")
+            while (!marker.isFile) delay(150)
+            JSONObject(marker.readText()).also { probe(marker.delete(), "reconnect_marker_cleanup_failed") }
+        }
+
+        val before = fetch()
+        val v0 = before.updatedAt ?: fail("reconnect_v0_missing")
+        probe(before.ownerUserId == fixture.owner && before.shopId == shopId && before.deletedAt == null &&
+            before.barcode == expected.barcode && before.productName == expected.name &&
+            before.retailPrice == expected.price && before.stockQuantity == expected.quantity &&
+            instant(v0) == instant(target.updatedAt), "reconnect_initial_remote_mismatch")
+
+        val ownedApp = object : MerchandiseControlApplication() {
+            fun attach() = attachBaseContext(context)
+        }.apply { attach() }
+        val appClass = MerchandiseControlApplication::class.java
+        fun install(name: String, value: Any) {
+            appClass.getDeclaredField(name).apply { isAccessible = true }.set(ownedApp, lazyOf(value))
+        }
+        install("database\$delegate", database)
+        install("supabaseClient\$delegate", client)
+        fun invoke(name: String) {
+            appClass.getDeclaredMethod(name).apply { isAccessible = true }.invoke(ownedApp)
+        }
+        val appScope = appClass.getDeclaredField("appScope").apply { isAccessible = true }.get(ownedApp) as CoroutineScope
+        val auth = ownedApp.authManager
+        val tracker = ownedApp.catalogSyncStateTracker
+        val repository = ownedApp.repository
+        val connectivity = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        fun validatedNetwork(): Boolean {
+            val network = connectivity.activeNetwork ?: return false
+            val capability = connectivity.getNetworkCapabilities(network) ?: return false
+            return capability.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                capability.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+        }
+
+        suspend fun awaitNetwork(expectedOnline: Boolean) = withTimeout(75_000L) {
+            while (tracker.networkAvailable.value != expectedOnline || validatedNetwork() != expectedOnline) delay(100)
+        }
+
+        val ref = database.productRemoteRefDao().getByRemoteId(id) ?: fail("reconnect_initial_ref_missing")
+        val local = database.productDao().getById(ref.productId) ?: fail("reconnect_initial_room_missing")
+        probe(local.productName == expected.name && local.retailPrice == expected.price &&
+            local.stockQuantity == expected.quantity, "reconnect_initial_room_mismatch")
+        val cursor = database.syncEventWatermarkDao()
+        val ledger = database.syncEventApplyStatusDao()
+        val baseline = database.syncRecoveryBaselineDao().get() ?: fail("reconnect_baseline_missing")
+        var catalogCoordinator: CatalogAutoSyncCoordinator? = null
+        var historyCoordinator: HistorySessionPushCoordinator? = null
+        try {
+            auth.restoreSession()
+            withTimeout(25_000L) {
+                while ((auth.state.value as? AuthState.SignedIn)?.userId != fixture.owner) delay(100)
+            }
+            ownedApp.shopContextRepository.refresh(fixture.owner)
+            val shopContext = ownedApp.shopContextRepository.state.value
+            probe(shopContext.ownerUserId == fixture.owner && shopContext.activeShopId == shopId &&
+                shopContext.syncAllowed, "reconnect_shop_not_ready")
+            val bound = repository.resolveBusinessDataScope(scope)
+            tracker.updateBusinessDataScopeState(bound)
+            probe(tracker.allowsBusinessDataScope(fixture.owner, shopContext.selectedShop), "reconnect_scope_not_ready")
+            instrumentation.runOnMainSync { invoke("registerNetworkAutoSyncTrigger") }
+            awaitNetwork(true)
+
+            // Create the real coordinators before the offline window. This keeps their
+            // initial auth signals separate from the network trigger being observed.
+            historyCoordinator = ownedApp.historySessionPushCoordinator
+            catalogCoordinator = ownedApp.catalogAutoSyncCoordinator
+            // Establish the real device heartbeat while online, before the phase
+            // where the network callback will carry the only new catalog event.
+            val prime = appClass.getDeclaredMethod(
+                "registerShopDeviceBestEffort", AuthState::class.java, String::class.java
+            ).apply { isAccessible = true }
+            instrumentation.runOnMainSync { prime.invoke(ownedApp, auth.state.value, "reconnect_probe_setup") }
+            delay(2_000L)
+            withTimeout(12_000L) { while (tracker.isSyncing.value) delay(100L) }
+            val initialCursor = cursor.get(fixture.owner, scope.storeId)?.lastSyncEventId
+                ?: fail("reconnect_initial_cursor_missing")
+            val ready = JSONObject().put("pid", android.os.Process.myPid()).put("productId", id)
+                .put("updatedAt", v0).put("before", initialCursor).put("localProductId", ref.productId)
+            publish("prepared", ready)
+            awaitNetwork(false)
+            publish("offline", ready)
+            val committed = await("remote")
+            val eventId = committed.getLong("eventId")
+            val winningName = committed.getString("productName")
+            val v1 = committed.getString("updatedAt")
+            probe(committed.getString("productId") == id && instant(v1) > instant(v0) &&
+                winningName != expected.name && eventId > initialCursor, "reconnect_remote_marker_mismatch")
+            probe(tracker.networkAvailable.value == false && !validatedNetwork() &&
+                database.productDao().getById(ref.productId) == local && ledger.get(fixture.owner, scope.storeId, eventId) == null &&
+                cursor.get(fixture.owner, scope.storeId)?.lastSyncEventId == initialCursor, "reconnect_room_changed_offline")
+            publish("restore", JSONObject().put("productId", id).put("eventId", eventId))
+            awaitNetwork(true)
+            val applied = withTimeout(75_000L) {
+                while (ledger.get(fixture.owner, scope.storeId, eventId)?.status != SyncEventApplyStatusValues.APPLIED) {
+                    delay(150)
+                }
+                checkNotNull(ledger.get(fixture.owner, scope.storeId, eventId))
+            }
+
+            val remote = fetch()
+            val finalRoom = database.productDao().getById(ref.productId) ?: fail("reconnect_final_room_missing")
+            val finalRef = database.productRemoteRefDao().getByRemoteId(id) ?: fail("reconnect_final_ref_missing")
+            val finalCursor = cursor.get(fixture.owner, scope.storeId)?.lastSyncEventId
+                ?: fail("reconnect_final_cursor_missing")
+            val finalBaseline = database.syncRecoveryBaselineDao().get() ?: fail("reconnect_final_baseline_missing")
+            probe(finalBaseline.generationId == baseline.generationId && finalCursor >= eventId &&
+                applied.shopId == shopId && applied.domain == SyncEventDomains.CATALOG &&
+                Json.decodeFromString<SyncEventEntityIds>(applied.entityIdsJson).productIds == listOf(id),
+                "reconnect_event_identity_mismatch")
+            probe(remote.productName == winningName && instant(checkNotNull(remote.updatedAt)) == instant(v1) &&
+                remote.copy(productName = before.productName, updatedAt = v0) == before &&
+                finalRoom.productName == winningName && finalRoom.copy(productName = local.productName) == local &&
+                finalRef.productId == ref.productId && instant(checkNotNull(finalRef.remoteUpdatedAt)) == instant(v1),
+                "reconnect_readback_mismatch")
+            return ready.put("after", finalCursor).put("eventId", eventId)
+                .put("finalUpdatedAt", v1).put("productName", winningName)
+        } finally {
+            instrumentation.runOnMainSync { invoke("unregisterNetworkAutoSyncTrigger") }
+            catalogCoordinator?.shutdown()
+            historyCoordinator?.shutdown()
+            auth.shutdown()
+            appScope.cancel()
         }
     }
 
@@ -428,15 +607,15 @@ class Task146LocalSupabaseDeviceTest {
         }
     }
 
-    private suspend fun withDatabase(
+    private suspend fun <T> withDatabase(
         context: T20IsolatedDatabaseContext,
-        block: suspend (AppDatabase) -> Unit
-    ) {
+        block: suspend (AppDatabase) -> T
+    ): T {
         val database = Room.databaseBuilder(context, AppDatabase::class.java, "task146-live.db")
             .addMigrations(*AppDatabase.PRODUCTION_MIGRATIONS.toTypedArray())
             .build()
         try {
-            block(database)
+            return block(database)
         } finally {
             database.close()
         }
@@ -472,6 +651,7 @@ class Task146LocalSupabaseDeviceTest {
         val peer = data.optJSONObject("peer")?.let(::PeerProduct)
         val adminTombstone = data.optJSONObject("adminTombstone")?.let(::AdminTombstoneProduct)
         val conditionalConflict = data.optJSONObject("conditionalConflict")?.let(::ConditionalConflictProduct)
+        val networkReconnect = data.optJSONObject("networkReconnect")?.let(::ConditionalConflictProduct)
 
         init {
             val origin = Uri.parse(url)
