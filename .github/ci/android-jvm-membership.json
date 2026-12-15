@@ -4399,6 +4399,10 @@
         },
         {
           "classname": "com.example.merchandisecontrolsplitview.data.StorefrontProductPagingProjectionTest",
+          "name": "catalog search finds a product by its alternate name during ordinary use and recovery"
+        },
+        {
+          "classname": "com.example.merchandisecontrolsplitview.data.StorefrontProductPagingProjectionTest",
           "name": "catalog rows use current price and relations while previous price loads per product"
         },
         {
@@ -7634,7 +7638,7 @@
           "name": "visible summaries continue beyond one hundred without duplicate reload"
         }
       ],
-      "total": 1845,
+      "total": 1846,
       "class_count": 111,
       "allowed_skips": [
         {
