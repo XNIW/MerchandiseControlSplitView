@@ -25,16 +25,23 @@ import io.github.jan.supabase.createSupabaseClient
 import io.github.jan.supabase.logging.LogLevel
 import io.github.jan.supabase.postgrest.Postgrest
 import java.io.File
+import java.io.IOException
+import java.net.InetSocketAddress
+import java.net.Socket
 import java.time.OffsetDateTime
+import java.time.format.DateTimeFormatterBuilder
 import java.util.UUID
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
+import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assume.assumeTrue
 import org.junit.Test
@@ -57,9 +64,12 @@ class Task146LocalSupabaseDeviceTest {
         val expectAdminTombstone = args.getString("task146AdminTombstone") == "true"
         val expectConditionalConflict = args.getString("task146ConditionalConflict") == "true"
         val expectNetworkReconnect = args.getString("task146NetworkReconnect") == "true"
+        val saveWhileOffline = args.getString("task146NetworkReconnectWrite") == "true"
+        val readOnly = args.getString("task146ReadOnly") == "true"
         val specialized = listOf(expectAdminTombstone, expectConditionalConflict, expectNetworkReconnect).count { it }
         check(specialized < 2)
-        check(specialized == 0 || args.getString("task146ReadOnly") == "true")
+        check(!saveWhileOffline || (expectNetworkReconnect && !readOnly))
+        check(specialized == 0 || readOnly || saveWhileOffline)
         val secretInput = File(target.filesDir, "task146-supabase-$runId.json")
         val runRoot = File(target.cacheDir, "task146-supabase-${UUID.randomUUID()}")
         val context = T20IsolatedDatabaseContext(target, runRoot)
@@ -104,12 +114,13 @@ class Task146LocalSupabaseDeviceTest {
                             recoverRoom(context, db, reader, client, fixture, scope, prepare = true)
                             verifyValidatedNetworkReconnect(
                                 instrumentation, context, fixture, client, catalog, db, scope,
-                                File(target.filesDir, "task146-reconnect-$runId")
+                                File(target.filesDir, "task146-reconnect-$runId"), saveWhileOffline
                             )
                         }
                         instrumentation.sendStatus(2, Bundle().apply {
                             putString("task146NetworkReconnectRoom", "PASS")
                             putString("task146NetworkReconnectResult", observed.toString())
+                            if (saveWhileOffline) putString("task146NetworkReconnectWrite", "PASS")
                         })
                         return@withTimeout
                     }
@@ -258,7 +269,8 @@ class Task146LocalSupabaseDeviceTest {
         catalog: SupabaseCatalogRemoteDataSource,
         database: AppDatabase,
         scope: Task126OwnerStoreScope,
-        control: File
+        control: File,
+        saveWhileOffline: Boolean
     ): JSONObject {
         val target = fixture.networkReconnect ?: fail("reconnect_fixture_missing")
         val id = target.productId
@@ -266,6 +278,13 @@ class Task146LocalSupabaseDeviceTest {
         val shopId = fixture.shop.shopId
         probe(expected.barcode.startsWith("ECO-RECONNECT-ANDROID-") && expected.barcode != fixture.seedBarcode,
             "reconnect_target_invalid")
+        val origin = Uri.parse(fixture.url)
+        val editedName = "Android offline reconnect edit"
+        if (saveWhileOffline) {
+            probe(expected.barcode.startsWith("ECO-RECONNECT-ANDROID-WRITE-") &&
+                origin.host == "10.0.2.2" && origin.port == 65421 && expected.name != editedName,
+                "reconnect_write_fixture_invalid")
+        }
 
         fun instant(text: String) = OffsetDateTime.parse(text).toInstant()
         suspend fun fetch() = catalog.fetchCatalogByIds(emptySet(), emptySet(), setOf(id), shopId)
@@ -363,6 +382,127 @@ class Task146LocalSupabaseDeviceTest {
                 .put("updatedAt", v0).put("before", initialCursor).put("localProductId", ref.productId)
             publish("prepared", ready)
             awaitNetwork(false)
+            if (saveWhileOffline) {
+                val ackDomain = LOCAL_ACK_BODY_PREFIX + ShopSyncRowDomain.PRODUCTS.wireValue
+                val manifest = database.syncRecoveryManifestDao()
+                val productRefs = database.productRemoteRefDao()
+                val databaseName = database.openHelper.databaseName ?: fail("reconnect_write_database_name_missing")
+                probe(context.getDatabasePath(databaseName).isFile, "reconnect_write_database_not_file_backed")
+                val revision = ref.localChangeRevision + 1
+                val proposed = local.copy(productName = editedName)
+                suspend fun requireOfflineTransport() {
+                    probe(tracker.networkAvailable.value == false && !validatedNetwork(), "reconnect_write_unexpected_network")
+                    val dialed = withContext(Dispatchers.IO) {
+                        try {
+                            Socket().use { socket ->
+                                socket.connect(InetSocketAddress("10.0.2.2", origin.port), 1_500)
+                            }
+                            true
+                        } catch (_: IOException) {
+                            false
+                        }
+                    }
+                    probe(!dialed, "reconnect_write_transport_still_reachable")
+                }
+                suspend fun productIntent(): CatalogIntentProvenance =
+                    loadBusinessResolutionSnapshot(database, fixture.owner, scope.storeId)?.intents?.singleOrNull {
+                        it.remoteId == id && it.intent?.revision == revision
+                    }?.intent ?: fail("reconnect_write_intent_missing")
+
+                requireOfflineTransport()
+                probe(ref.localChangeRevision == ref.lastSyncedLocalRevision &&
+                    ref.remoteUpdatedAt?.let(::instant) == instant(v0) && !repository.hasCatalogCloudPendingWorkInclusive(), "reconnect_write_baseline_dirty")
+                val priorAck = manifest.get(baseline.generationId, ackDomain, id)
+                repository.updateProductFromEditor(local, proposed)
+                val dirty = productRefs.getByRemoteId(id) ?: fail("reconnect_write_pending_ref_missing")
+                val pending = productIntent()
+                probe(database.productDao().getById(ref.productId) == proposed &&
+                    dirty.productId == ref.productId && dirty.localChangeRevision == revision &&
+                    dirty.lastSyncedLocalRevision == ref.lastSyncedLocalRevision &&
+                    dirty.remoteUpdatedAt == ref.remoteUpdatedAt &&
+                    pending.parentRevision == ref.localChangeRevision &&
+                    pending.intendedFields == listOf("productname") && pending.desired.productName == editedName &&
+                    pending.dispatchOperationKeys.isEmpty() && repository.hasCatalogCloudPendingWorkInclusive(),
+                    "reconnect_write_dirty_revision_mismatch")
+                publish("offline-saved", JSONObject(ready.toString()).put("pendingRevision", revision)
+                    .put("previousAckRevision", dirty.lastSyncedLocalRevision).put("productName", editedName))
+
+                val outside = await("offline-verified")
+                requireOfflineTransport()
+                probe(outside.getString("productId") == id && instant(outside.getString("updatedAt")) == instant(v0) &&
+                    outside.getString("productName") == expected.name && outside.getInt("newEvents") == 0 &&
+                    outside.getLong("scopeWatermark") == initialCursor &&
+                    cursor.get(fixture.owner, scope.storeId)?.lastSyncEventId == initialCursor &&
+                    database.productDao().getById(ref.productId) == proposed &&
+                    productRefs.getByRemoteId(id) == dirty && productIntent() == pending &&
+                    manifest.get(baseline.generationId, ackDomain, id) == priorAck,
+                    "reconnect_write_changed_remotely_while_offline")
+                publish("restore", JSONObject().put("productId", id).put("pendingRevision", revision))
+                awaitNetwork(true)
+
+                withTimeout(75_000L) {
+                    while (productRefs.getByRemoteId(id)?.lastSyncedLocalRevision != revision ||
+                        (cursor.get(fixture.owner, scope.storeId)?.lastSyncEventId ?: 0L) <= initialCursor ||
+                        tracker.isSyncing.value) {
+                        delay(150)
+                    }
+                }
+                val clean = productRefs.getByRemoteId(id) ?: fail("reconnect_write_ack_ref_missing")
+                val dispatches = productIntent().dispatchOperationKeys
+                val operationKey = dispatches.singleOrNull() ?: fail("reconnect_write_expected_one_operation")
+                val finalCursor = cursor.get(fixture.owner, scope.storeId)?.lastSyncEventId
+                    ?: fail("reconnect_write_cursor_missing")
+                val finalBaseline = database.syncRecoveryBaselineDao().get() ?: fail("reconnect_write_baseline_missing")
+                probe(finalBaseline.generationId == baseline.generationId &&
+                    clean.productId == ref.productId && clean.localChangeRevision == revision &&
+                    clean.lastSyncedLocalRevision == revision && database.productDao().getById(ref.productId) == proposed &&
+                    database.syncEventOutboxDao().getByOperationKey(fixture.owner, operationKey) == null &&
+                    !repository.hasCatalogCloudPendingWorkInclusive() && database.syncEventOutboxDao()
+                        .listPendingPageForScope(fixture.owner, scope.storeId, -1, 0, 1).isEmpty(),
+                    "reconnect_write_ack_or_pending_mismatch")
+
+                val upstream = fetch()
+                val v1 = upstream.updatedAt ?: fail("reconnect_write_v1_missing")
+                probe(upstream.productName == editedName && instant(v1) > instant(v0) &&
+                    upstream.copy(productName = before.productName, updatedAt = v0) == before &&
+                    clean.remoteUpdatedAt?.let(::instant) == instant(v1) &&
+                    clean.lastRemotePayloadFingerprint == fingerprintProductInbound(upstream.copy(updatedAt = clean.remoteUpdatedAt)),
+                    "reconnect_write_remote_body_mismatch")
+
+                // The ordinary fenced drain replaces the sparse write ACK with the canonical body.
+                val canonicalTime = DateTimeFormatterBuilder().appendInstant(6).toFormatter()
+                fun canonicalSpelling(value: String?): String? = value?.let {
+                    val formatted = canonicalTime.format(instant(it))
+                    probe(instant(formatted) == instant(it), "reconnect_write_timestamp_precision_lost")
+                    formatted
+                }
+                val productDomain = ShopSyncRowDomain.PRODUCTS
+                val canonicalRow = upstream.copy(updatedAt = canonicalSpelling(v1),
+                    primaryImageUpdatedAt = canonicalSpelling(upstream.primaryImageUpdatedAt))
+                val canonicalBody = ShopSyncRows.Products(listOf(canonicalRow))
+                    .toManifestRows(baseline.generationId, productDomain).single()
+                probe(canonicalBody.active && canonicalBody.payloadDigest != null &&
+                    manifest.get(baseline.generationId, productDomain.wireValue, id) == canonicalBody &&
+                    manifest.get(baseline.generationId, ackDomain, id) == null, "reconnect_write_canonical_body_mismatch")
+                val eventWindow = (ledger.listByStatus(fixture.owner, scope.storeId, SyncEventApplyStatusValues.APPLIED) +
+                    ledger.listByStatus(fixture.owner, scope.storeId, SyncEventApplyStatusValues.SKIPPED))
+                    .filter { it.eventId > initialCursor }.sortedBy { it.eventId }
+                probe(eventWindow.size in 1..2 && eventWindow.last().eventId == finalCursor && eventWindow.all {
+                    it.shopId == shopId && it.domain == SyncEventDomains.CATALOG &&
+                        Json.decodeFromString<SyncEventEntityIds>(it.entityIdsJson).productIds == listOf(id) &&
+                        ((it.status == SyncEventApplyStatusValues.APPLIED && it.reason == SyncEventApplyStatusReasons.APPLIED) ||
+                            (it.status == SyncEventApplyStatusValues.SKIPPED && it.reason == SyncEventApplyStatusReasons.SELF_ORIGIN))
+                }, "reconnect_write_event_ledger_mismatch")
+                val eventReceipts = JSONArray(eventWindow.map {
+                    JSONObject().put("id", it.eventId).put("status", it.status).put("reason", it.reason)
+                        .put("clientEventId", it.clientEventId ?: JSONObject.NULL)
+                })
+                return ready.put("after", finalCursor).put("productName", editedName).put("finalUpdatedAt", v1)
+                    .put("ackRevision", clean.lastSyncedLocalRevision).put("operationKey", operationKey)
+                    .put("sameGeneration", true).put("pendingAfter", false).put("fileBackedRoom", true)
+                    .put("canonicalBodyDigest", canonicalBody.payloadDigest).put("sparseAckRetired", true)
+                    .put("eventReceipts", eventReceipts)
+            }
             publish("offline", ready)
             val committed = await("remote")
             val eventId = committed.getLong("eventId")
