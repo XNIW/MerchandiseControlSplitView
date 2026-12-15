@@ -20,11 +20,14 @@ import io.github.jan.supabase.createSupabaseClient
 import io.github.jan.supabase.logging.LogLevel
 import io.github.jan.supabase.postgrest.Postgrest
 import java.io.File
+import java.time.OffsetDateTime
 import java.util.UUID
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.json.Json
 import org.json.JSONObject
 import org.junit.Assume.assumeTrue
 import org.junit.Test
@@ -44,12 +47,14 @@ class Task146LocalSupabaseDeviceTest {
         check(target.applicationContext.javaClass == Application::class.java)
         val runId = args.getString("task146RunId").orEmpty()
         check(Regex("[a-z0-9-]{1,24}").matches(runId))
+        val expectAdminTombstone = args.getString("task146AdminTombstone") == "true"
+        check(!expectAdminTombstone || args.getString("task146ReadOnly") == "true")
         val secretInput = File(target.filesDir, "task146-supabase-$runId.json")
         val runRoot = File(target.cacheDir, "task146-supabase-${UUID.randomUUID()}")
         val context = T20IsolatedDatabaseContext(target, runRoot)
         var phase = "fixture"
         try {
-            withTimeout(150_000L) {
+            withTimeout(if (expectAdminTombstone) 420_000L else 150_000L) {
                 val fixture = try {
                     Fixture(JSONObject(secretInput.readText()))
                 } finally {
@@ -84,7 +89,7 @@ class Task146LocalSupabaseDeviceTest {
                         phase = "recover_canonical_room"
                         recoverRoom(context, db, reader, client, fixture, scope, prepare = true)
                         phase = "catalog_read_room"
-                        val (repository, _) = qualifiedRepository(db, reader, scope)
+                        val (repository, tracker) = qualifiedRepository(db, reader, scope)
                         val seeded = requireNotNull(repository.findProductByBarcode(fixture.seedBarcode))
                         check(seeded.retailPrice == fixture.seedPrice && seeded.stockQuantity == fixture.seedQuantity)
                         check(seeded.supplierId != null && seeded.categoryId != null)
@@ -97,6 +102,22 @@ class Task146LocalSupabaseDeviceTest {
                         phase = "foreign_shop_access"
                         val foreign = catalog.fetchCatalog(fixture.foreignShop).getOrThrow()
                         check(foreign.products.isEmpty() && foreign.suppliers.isEmpty() && foreign.categories.isEmpty())
+
+                        if (expectAdminTombstone) {
+                            phase = "admin_tombstone"
+                            val control = File(target.filesDir, "task146-tombstone-$runId")
+                            val observed = verifyAdminTombstone(db, repository, fixture, scope.storeId, control) {
+                                tracker.withBusinessDataScopeFlight(fixture.owner, fixture.shop) {
+                                    repository.drainSyncEventsFromRemote(
+                                        catalog, prices, events, fixture.owner, CatalogSyncProgressReporter { }, fixture.shop
+                                    ).getOrThrow()
+                                }
+                            }
+                            instrumentation.sendStatus(2, Bundle().apply {
+                                putString("task146AdminTombstone", "PASS")
+                                putString("task146AdminTombstoneResult", observed.toString())
+                            })
+                        }
 
                         if (args.getString("task146ReadOnly") != "true") {
                             phase = "save_without_transport"
@@ -185,6 +206,90 @@ class Task146LocalSupabaseDeviceTest {
             }.takeIf { it.matches(Regex("[A-Za-z0-9_]{1,100}")) } ?: "redacted"
             throw AssertionError("TASK146 local Supabase phase=$phase code=$code")
         }
+    }
+
+    private suspend fun verifyAdminTombstone(
+        db: AppDatabase,
+        repository: DefaultInventoryRepository,
+        fixture: Fixture,
+        store: String,
+        control: File,
+        drain: suspend () -> CatalogSyncSummary
+    ): JSONObject {
+        val target = fixture.adminTombstone ?: fail("admin_tombstone_fixture_missing")
+        val product = target.product
+        probe(product.barcode.startsWith("ECO1215-ADMIN-TOMBSTONE-") && product.barcode != fixture.seedBarcode,
+            "admin_tombstone_target_invalid")
+        val local = repository.findProductByBarcode(product.barcode) ?: fail("admin_tombstone_initial_product_missing")
+        probe(local.productName == product.name && local.retailPrice == product.price && local.stockQuantity == product.quantity,
+            "admin_tombstone_initial_product_mismatch")
+        probe(db.productRemoteRefDao().getByRemoteId(target.productId)?.productId == local.id,
+            "admin_tombstone_initial_ref_mismatch")
+        val baseline = db.syncRecoveryBaselineDao().get() ?: fail("admin_tombstone_initial_receipt_missing")
+        val generation = baseline.generationId
+        val manifest = db.syncRecoveryManifestDao()
+        val domain = ShopSyncRowDomain.PRODUCTS.wireValue
+        val original = manifest.get(generation, domain, target.productId) ?: fail("admin_tombstone_initial_manifest_missing")
+        probe(original.active && original.payloadDigest != null, "admin_tombstone_initial_manifest_inactive")
+        val watermarks = db.syncEventWatermarkDao()
+        val before = watermarks.get(fixture.owner, store)?.lastSyncEventId ?: fail("admin_tombstone_initial_cursor_missing")
+        val anchor = repository.findProductByBarcode(fixture.seedBarcode)
+        val ready = File(control.path + "-ready.json")
+        val ack = File(control.path + "-archived.json")
+        val pending = File(control.path + "-ready.pending")
+        probe(!ready.exists() && !ack.exists() && pending.createNewFile(), "admin_tombstone_control_exists")
+        val witness = JSONObject().put("productId", target.productId).put("barcode", product.barcode)
+            .put("localProductId", local.id).put("generation", generation).put("before", before)
+            .put("pid", android.os.Process.myPid())
+        pending.writeText(witness.toString())
+        probe(pending.renameTo(ready), "admin_tombstone_ready_publication_failed")
+        val archived = withTimeout(300_000L) {
+            while (!ack.isFile) delay(200L)
+            JSONObject(ack.readText()).also { probe(ack.delete(), "admin_tombstone_control_cleanup_failed") }
+        }
+        val eventId = archived.getLong("eventId")
+        probe(archived.getString("productId") == target.productId && eventId > before,
+            "admin_tombstone_event_mismatch")
+        probe(db.syncRecoveryBaselineDao().get() == baseline && watermarks.get(fixture.owner, store)?.lastSyncEventId == before &&
+            db.productDao().getById(local.id) == local, "admin_tombstone_local_state_changed_before_drain")
+        val ledger = db.syncEventApplyStatusDao()
+        probe(ledger.get(fixture.owner, store, eventId) == null, "admin_tombstone_already_applied")
+
+        val applied = drain()
+        val after = watermarks.get(fixture.owner, store)?.lastSyncEventId ?: fail("admin_tombstone_cursor_missing")
+        probe(!applied.manualFullSyncRequired && !applied.syncEventsGapDetected && !applied.fullCatalogFetch &&
+            applied.syncEventsProcessed > 0 && applied.syncEventsWatermarkBefore == before &&
+            applied.syncEventsWatermarkAfter == after && after >= eventId, "admin_tombstone_ordinary_drain_failed")
+        val published = db.syncRecoveryBaselineDao().get() ?: fail("admin_tombstone_receipt_missing")
+        val checkpoint = decodeRecoveryCheckpointJson(published.checkpointJson)
+        probe(published.generationId == generation && checkpoint.scope == decodeRecoveryCheckpointJson(baseline.checkpointJson).scope &&
+            checkpoint.syncEvents.maxId == after.toString() && db.syncRecoveryJournalDao().get() == null,
+            "admin_tombstone_receipt_changed_generation_or_scope")
+        db.withTransaction { validateShopSyncActiveReceipt(db, generation, checkpoint) }
+        probe(db.productDao().getById(local.id) == null && db.productRemoteRefDao().getByRemoteId(target.productId) == null &&
+            repository.findProductByBarcode(product.barcode) == null && repository.findProductByBarcode(fixture.seedBarcode) == anchor,
+            "admin_tombstone_room_catalog_mismatch")
+        val tombstone = manifest.get(generation, domain, target.productId) ?: fail("admin_tombstone_manifest_missing")
+        val version = tombstone.versionLine.split('\u001f')
+        fun instant(text: String) = OffsetDateTime.parse(text).toInstant()
+        probe(!tombstone.active && tombstone.payloadDigest == null && tombstone.identityLine == original.identityLine &&
+            version.size == 7 && version[0] == target.productId && version.drop(3).all { it == "-" } &&
+            instant(version[1]) == instant(archived.getString("updatedAt")) &&
+            instant(version[2]) == instant(archived.getString("deletedAt")), "admin_tombstone_manifest_mismatch")
+        val status = ledger.get(fixture.owner, store, eventId) ?: fail("admin_tombstone_apply_status_missing")
+        probe(status.status == SyncEventApplyStatusValues.APPLIED && status.shopId == fixture.shop.shopId &&
+            status.domain == SyncEventDomains.CATALOG &&
+            Json.decodeFromString<SyncEventEntityIds>(status.entityIdsJson).productIds == listOf(target.productId),
+            "admin_tombstone_apply_status_mismatch")
+
+        val replay = drain()
+        probe(!replay.manualFullSyncRequired && !replay.syncEventsGapDetected && !replay.syncEventsOrdinaryPending &&
+            replay.syncEventsProcessed == 0 && replay.syncEventsFetched == 0 && replay.targetedProductsFetched == 0 &&
+            replay.syncEventsWatermarkBefore == after && replay.syncEventsWatermarkAfter == after &&
+            manifest.get(generation, domain, target.productId) == tombstone && ledger.get(fixture.owner, store, eventId) == status,
+            "admin_tombstone_replay_not_noop")
+        return witness.put("eventId", eventId).put("after", after).put("tombstoneDeletedAt", version[2])
+            .put("tombstoneUpdatedAt", version[1]).put("applyStatus", status.status).put("replayEvents", replay.syncEventsProcessed)
     }
 
     private suspend fun recoverRoom(
@@ -279,6 +384,7 @@ class Task146LocalSupabaseDeviceTest {
         val seedPrice: Double = data.getDouble("seedPrice")
         val seedQuantity: Double = data.getDouble("seedQuantity")
         val peer = data.optJSONObject("peer")?.let(::PeerProduct)
+        val adminTombstone = data.optJSONObject("adminTombstone")?.let(::AdminTombstoneProduct)
 
         init {
             val origin = Uri.parse(url)
@@ -298,6 +404,15 @@ class Task146LocalSupabaseDeviceTest {
         val name: String = data.getString("name")
         val price: Double = data.getDouble("price")
         val quantity: Double = data.getDouble("quantity")
+    }
+
+    private class AdminTombstoneProduct(data: JSONObject) {
+        val productId = UUID.fromString(data.getString("productId")).toString()
+        val product = PeerProduct(data)
+    }
+
+    private fun probe(condition: Boolean, code: String) {
+        if (!condition) fail(code)
     }
 
     private fun fail(code: String): Nothing = throw ProbeFailure(code)
