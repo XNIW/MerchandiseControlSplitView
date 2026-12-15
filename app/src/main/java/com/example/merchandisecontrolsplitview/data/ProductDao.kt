@@ -12,10 +12,11 @@ private const val CURRENT_PRODUCT_DETAILS = """
     LEFT JOIN categories c ON p.categoryId = c.id
 """
 
-private const val CURRENT_PRODUCT_FILTER = """
+private const val PRODUCT_SEARCH_FILTER = """
     (:filter IS NULL
        OR p.barcode LIKE '%' || :filter || '%'
        OR p.productName LIKE '%' || :filter || '%'
+       OR p.secondProductName LIKE '%' || :filter || '%'
        OR s.name LIKE '%' || :filter || '%'
        OR p.itemNumber LIKE '%' || :filter || '%'
        OR c.name LIKE '%' || :filter || '%')
@@ -34,12 +35,7 @@ interface ProductDao {
     FROM products p
     LEFT JOIN suppliers s ON p.supplierId = s.id
     LEFT JOIN categories c ON p.categoryId = c.id
-    WHERE (:filter IS NULL OR 
-           p.barcode LIKE '%' || :filter || '%' OR 
-           p.productName LIKE '%' || :filter || '%' OR 
-           s.name LIKE '%' || :filter || '%' OR
-           p.itemNumber LIKE '%' || :filter || '%' OR
-           c.name LIKE '%' || :filter || '%')
+    WHERE $PRODUCT_SEARCH_FILTER
     ORDER BY p.id ASC
 """)
     fun getAllPaged(filter: String?): PagingSource<Int, Product>
@@ -275,12 +271,7 @@ FROM products p
 LEFT JOIN suppliers s ON p.supplierId = s.id
 LEFT JOIN categories c ON p.categoryId = c.id
 LEFT JOIN product_price_summary v ON v.productId = p.id
-WHERE (:filter IS NULL 
-   OR p.barcode LIKE '%' || :filter || '%' 
-   OR p.productName LIKE '%' || :filter || '%'
-   OR s.name LIKE '%' || :filter || '%'
-   OR p.itemNumber LIKE '%' || :filter || '%'
-   OR c.name LIKE '%' || :filter || '%')
+WHERE $PRODUCT_SEARCH_FILTER
 ORDER BY p.id ASC
 """)
     fun getAllWithDetailsPaged(filter: String?): PagingSource<Int, ProductWithDetails>
@@ -297,12 +288,7 @@ LEFT JOIN suppliers s ON p.supplierId = s.id
 LEFT JOIN categories c ON p.categoryId = c.id
 LEFT JOIN product_price_summary v ON v.productId = p.id
 WHERE (:applyProductIds = 0 OR p.id IN (:productIds))
-  AND (:filter IS NULL
-   OR p.barcode LIKE '%' || :filter || '%'
-   OR p.productName LIKE '%' || :filter || '%'
-   OR s.name LIKE '%' || :filter || '%'
-   OR p.itemNumber LIKE '%' || :filter || '%'
-   OR c.name LIKE '%' || :filter || '%')
+  AND $PRODUCT_SEARCH_FILTER
 ORDER BY p.id ASC
 """)
     fun getAllWithDetailsPagedForProductIds(
@@ -313,7 +299,7 @@ ORDER BY p.id ASC
 
     @Transaction
     @Query(CURRENT_PRODUCT_DETAILS +
-        " WHERE (:applyProductIds = 0 OR p.id IN (:productIds)) AND " + CURRENT_PRODUCT_FILTER +
+        " WHERE (:applyProductIds = 0 OR p.id IN (:productIds)) AND " + PRODUCT_SEARCH_FILTER +
         " ORDER BY p.id ASC")
     fun getCurrentDetailsPaged(
         filter: String?,
@@ -321,7 +307,7 @@ ORDER BY p.id ASC
         productIds: List<Long>
     ): PagingSource<Int, ProductWithDetails>
 
-    @Query(CURRENT_PRODUCT_DETAILS + " WHERE " + CURRENT_PRODUCT_FILTER + " ORDER BY p.id ASC LIMIT :limit OFFSET :offset")
+    @Query(CURRENT_PRODUCT_DETAILS + " WHERE " + PRODUCT_SEARCH_FILTER + " ORDER BY p.id ASC LIMIT :limit OFFSET :offset")
     suspend fun getCurrentDetailsPage(filter: String?, limit: Int, offset: Long): List<ProductWithDetails>
 
     @Transaction

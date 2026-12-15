@@ -85,6 +85,29 @@ class StorefrontProductPagingProjectionTest {
     }
 
     @Test
+    fun `catalog search finds a product by its alternate name during ordinary use and recovery`() = runTest {
+        val alternate = "艾草组合"
+        val productId = repository.addProductAndReturnId(
+            product("SEARCH-PRIMARY", "Bundle").copy(secondProductName = alternate)
+        )
+        val unrelatedId = repository.addProductAndReturnId(product("SEARCH-OTHER", "Another bundle"))
+
+        val raw = db.productDao().getAllPaged(alternate).load(refresh()) as PagingSource.LoadResult.Page
+        val legacy = repository.getProductsWithDetailsPaged(alternate).load(refresh()) as PagingSource.LoadResult.Page
+        val current = repository.getCurrentDetailsPaged(alternate, setOf(productId, unrelatedId))
+            .load(refresh()) as PagingSource.LoadResult.Page
+        val filteredOut = repository.getProductsWithDetailsPaged(alternate, setOf(unrelatedId))
+            .load(refresh()) as PagingSource.LoadResult.Page
+        val recovery = db.productDao().getCurrentDetailsPage(alternate, limit = 20, offset = 0)
+
+        assertEquals(listOf(productId), raw.data.map { it.id })
+        assertEquals(listOf(productId), legacy.data.map { it.product.id })
+        assertEquals(listOf(productId), current.data.map { it.product.id })
+        assertEquals(emptyList<ProductWithDetails>(), filteredOut.data)
+        assertEquals(listOf(productId), recovery.map { it.product.id })
+    }
+
+    @Test
     fun `cloud confirmation reattaches after same scope cutover and rejects another owner`() = runTest {
         db.productDao().insert(product("CAT-ACK", "Acknowledgement"))
         val productId = requireNotNull(db.productDao().findByBarcode("CAT-ACK")).id
