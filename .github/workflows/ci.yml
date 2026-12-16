@@ -44,6 +44,8 @@ jobs:
           validate-wrappers: true
 
       - name: Run pertinent lifecycle and bootstrap tests
+        env:
+          JAVA_TOOL_OPTIONS: -Drobolectric.dependency.repo.url=https://repo.maven.apache.org/maven2
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/task146-a5/pertinent59" "$RUNNER_TEMP/task146-a5/full"
@@ -96,6 +98,8 @@ jobs:
           date -u +%Y-%m-%dT%H:%M:%S.%NZ > "$RUNNER_TEMP/task146-a5/pertinent59/custody-utc.txt"
 
       - name: Run full Debug tests, both APK builds and lint
+        env:
+          JAVA_TOOL_OPTIONS: -Drobolectric.dependency.repo.url=https://repo.maven.apache.org/maven2
         run: |
           set -euo pipefail
           date -u +%Y-%m-%dT%H:%M:%S.%NZ > "$RUNNER_TEMP/task146-a5/full/start-utc.txt"
