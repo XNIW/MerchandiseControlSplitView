@@ -12,7 +12,7 @@
       "cases": [
         {
           "classname": "com.example.merchandisecontrolsplitview.Ean13FallbackDecoderTest",
-          "name": "keepsUpcAliasUnderTheStockDecoder"
+          "name": "keepsUpcAliasWhenTheFallbackReadsTheSameBars"
         },
         {
           "classname": "com.example.merchandisecontrolsplitview.Ean13FallbackDecoderTest",
@@ -419,7 +419,7 @@
         },
         {
           "classname": "com.example.merchandisecontrolsplitview.Ean13FallbackDecoderTest",
-          "name": "keepsUpcAliasUnderTheStockDecoder"
+          "name": "keepsUpcAliasWhenTheFallbackReadsTheSameBars"
         },
         {
           "classname": "com.example.merchandisecontrolsplitview.Ean13FallbackDecoderTest",

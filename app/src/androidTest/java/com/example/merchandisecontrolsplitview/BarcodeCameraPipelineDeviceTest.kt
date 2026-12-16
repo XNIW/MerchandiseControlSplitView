@@ -82,6 +82,7 @@ class BarcodeCameraPipelineDeviceTest {
             ScanCase(BarcodeFormat.EAN_13, "2007654321022", 90),
             ScanCase(BarcodeFormat.EAN_13, existingBarcode, 270, existingName),
             ScanCase(BarcodeFormat.EAN_13, existingBarcode, 180, existingName),
+            ScanCase(BarcodeFormat.UPC_A, "012345678905", 90),
             ScanCase(BarcodeFormat.CODE_128, "MC-SCANNER-128", 0),
             ScanCase(BarcodeFormat.QR_CODE, "MC-SCANNER-QR", 90)
         )

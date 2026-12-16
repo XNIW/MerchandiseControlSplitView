@@ -49,7 +49,7 @@ class Ean13FallbackDecoderTest {
     }
 
     @Test
-    fun keepsUpcAliasUnderTheStockDecoder() {
+    fun keepsUpcAliasWhenTheFallbackReadsTheSameBars() {
         val source = generatedBarcode("012345678905", BarcodeFormat.UPC_A)
         val primary = Decoder(MultiFormatReader())
         val stock = checkNotNull(Ean13FallbackDecoder(primary).decode(source))
@@ -58,7 +58,9 @@ class Ean13FallbackDecoderTest {
         val stockMiss = object : Decoder(MultiFormatReader()) {
             override fun decode(source: LuminanceSource) = null
         }
-        assertNull(Ean13FallbackDecoder(stockMiss).decode(source))
+        val fallback = checkNotNull(Ean13FallbackDecoder(stockMiss).decode(source))
+        assertEquals(stock.barcodeFormat, fallback.barcodeFormat)
+        assertEquals(stock.text, fallback.text)
     }
 
     // Synthetic camera frame from the API 35 AVD, exact 461×461 Y plane
