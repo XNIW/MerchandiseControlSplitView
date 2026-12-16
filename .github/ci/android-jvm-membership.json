@@ -11,6 +11,22 @@
     "pertinent59": {
       "cases": [
         {
+          "classname": "com.example.merchandisecontrolsplitview.Ean13FallbackDecoderTest",
+          "name": "keepsUpcAliasUnderTheStockDecoder"
+        },
+        {
+          "classname": "com.example.merchandisecontrolsplitview.Ean13FallbackDecoderTest",
+          "name": "preservesStockOneAndTwoDimensionalDecodes"
+        },
+        {
+          "classname": "com.example.merchandisecontrolsplitview.Ean13FallbackDecoderTest",
+          "name": "readsExactEan13FromCapturedCameraLuminance"
+        },
+        {
+          "classname": "com.example.merchandisecontrolsplitview.Ean13FallbackDecoderTest",
+          "name": "rejectsEmptyPartialAndNoisyFrames"
+        },
+        {
           "classname": "com.example.merchandisecontrolsplitview.LocalStoreAvailabilityTest",
           "name": "explicitConcurrentRetrySharesOneAttemptAndDoesNotStartAutomaticRetryLoop"
         },
@@ -255,8 +271,8 @@
           "name": "ownedApplicationBootstrapUsesRealSdkMainLifecycleAndDrainsAllOwnedScopes"
         }
       ],
-      "total": 61,
-      "class_count": 5,
+      "total": 65,
+      "class_count": 6,
       "allowed_skips": []
     },
     "full1751": {
@@ -400,6 +416,22 @@
         {
           "classname": "com.example.merchandisecontrolsplitview.CheckpointTraceActivityLifecycleTest",
           "name": "warmPausedNewIntentRunsOnceOnlyAfterResume"
+        },
+        {
+          "classname": "com.example.merchandisecontrolsplitview.Ean13FallbackDecoderTest",
+          "name": "keepsUpcAliasUnderTheStockDecoder"
+        },
+        {
+          "classname": "com.example.merchandisecontrolsplitview.Ean13FallbackDecoderTest",
+          "name": "preservesStockOneAndTwoDimensionalDecodes"
+        },
+        {
+          "classname": "com.example.merchandisecontrolsplitview.Ean13FallbackDecoderTest",
+          "name": "readsExactEan13FromCapturedCameraLuminance"
+        },
+        {
+          "classname": "com.example.merchandisecontrolsplitview.Ean13FallbackDecoderTest",
+          "name": "rejectsEmptyPartialAndNoisyFrames"
         },
         {
           "classname": "com.example.merchandisecontrolsplitview.LocalStoreAvailabilityTest",
@@ -7666,8 +7698,8 @@
           "name": "visible summaries continue beyond one hundred without duplicate reload"
         }
       ],
-      "total": 1851,
-      "class_count": 111,
+      "total": 1855,
+      "class_count": 112,
       "allowed_skips": [
         {
           "classname": "com.example.merchandisecontrolsplitview.data.DefaultInventoryRepositoryTest",

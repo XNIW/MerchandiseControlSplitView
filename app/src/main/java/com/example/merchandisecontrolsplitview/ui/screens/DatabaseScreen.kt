@@ -460,6 +460,7 @@ fun DatabaseScreen(
                     val options = ScanOptions().apply {
                         setDesiredBarcodeFormats(ALL_CODE_TYPES)
                         setCaptureActivity(PortraitCaptureActivity::class.java)
+                        addExtra(PortraitCaptureActivity.EXTRA_DATABASE_EAN13_FALLBACK, true)
                         setOrientationLocked(true)
                         setBeepEnabled(true)
                         setPrompt(scanPromptText)
