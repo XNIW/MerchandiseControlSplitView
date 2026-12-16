@@ -117,6 +117,7 @@ class BarcodeCameraPipelineDeviceTest {
                     assertEquals(testCase.name, runBlocking { dao.findByBarcode(testCase.barcode)?.productName })
                     receipt.put(JSONObject().put("format", testCase.format.name)
                         .put("barcode", testCase.barcode).put("rotation", testCase.rotation)
+                        .put("previewWidth", scanner.previewWidth).put("previewHeight", scanner.previewHeight)
                         .put("destination", if (testCase.name == null) "new-editor" else "existing-editor"))
                 }
             }
@@ -154,7 +155,10 @@ class BarcodeCameraPipelineDeviceTest {
                 val view = activity.findViewById<BarcodeView>(com.google.zxing.client.android.R.id.zxing_barcode_surface)
                 val thread = field(BarcodeView::class.java, "decoderThread").get(view) as? DecoderThread
                 val crop = view.previewFramingRect
-                if (view.isPreviewActive && thread != null && crop != null) Scanner(activity, view, thread, Rect(crop)) else null
+                val preview = view.previewSize
+                if (view.isPreviewActive && thread != null && crop != null && preview != null) {
+                    Scanner(activity, view, thread, Rect(crop), preview.width, preview.height)
+                } else null
             }
         }
     }
@@ -217,9 +221,12 @@ class BarcodeCameraPipelineDeviceTest {
     private fun fixture(scanner: Scanner, testCase: ScanCase?): SourceData {
         val crop = scanner.crop
         val rotation = testCase?.rotation ?: 90
-        val uprightWidth = 720
-        val uprightHeight = 1280
-        check(Rect(0, 0, uprightWidth, uprightHeight).contains(crop))
+        // CameraPreview reports this size in display orientation, in the same space as the crop.
+        val uprightWidth = scanner.previewWidth
+        val uprightHeight = scanner.previewHeight
+        check(Rect(0, 0, uprightWidth, uprightHeight).contains(crop)) {
+            "Framing rect $crop must fit the ${uprightWidth}x$uprightHeight preview"
+        }
         val swapped = rotation == 90 || rotation == 270
         val rawWidth = if (swapped) uprightHeight else uprightWidth
         val rawHeight = if (swapped) uprightWidth else uprightHeight
@@ -266,6 +273,6 @@ class BarcodeCameraPipelineDeviceTest {
     private fun field(owner: Class<*>, name: String) = owner.getDeclaredField(name).apply { isAccessible = true }
 
     private data class Scanner(val activity: PortraitCaptureActivity, val view: BarcodeView,
-                               val thread: DecoderThread, val crop: Rect)
+                               val thread: DecoderThread, val crop: Rect, val previewWidth: Int, val previewHeight: Int)
     private data class ScanCase(val format: BarcodeFormat, val barcode: String, val rotation: Int, val name: String? = null)
 }
