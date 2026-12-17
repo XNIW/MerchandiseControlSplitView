@@ -278,6 +278,14 @@
     "full1751": {
       "cases": [
         {
+          "classname": "com.example.merchandisecontrolsplitview.ApplicationDefaultNetworkTest",
+          "name": "lossOfReplacementDefaultNetworkClearsOnlineState"
+        },
+        {
+          "classname": "com.example.merchandisecontrolsplitview.ApplicationDefaultNetworkTest",
+          "name": "unvalidatedReplacementDefaultNetworkClearsOnlineState"
+        },
+        {
           "classname": "com.example.merchandisecontrolsplitview.ApplicationLocalIdentityTest",
           "name": "alreadyCancelledApplicationScopeReleasesAcquiredAdmissionWithoutStartingTheProof"
         },
@@ -7698,8 +7706,8 @@
           "name": "visible summaries continue beyond one hundred without duplicate reload"
         }
       ],
-      "total": 1855,
-      "class_count": 112,
+      "total": 1857,
+      "class_count": 113,
       "allowed_skips": [
         {
           "classname": "com.example.merchandisecontrolsplitview.data.DefaultInventoryRepositoryTest",
