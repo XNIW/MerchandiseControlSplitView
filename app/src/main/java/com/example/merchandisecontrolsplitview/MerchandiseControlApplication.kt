@@ -190,7 +190,7 @@ open class MerchandiseControlApplication : Application() {
     private var localStoreOpenAttempt = 0L
     private var businessRuntimeInitialized = false
     private var applicationTerminated = false
-    private val validatedNetworks = mutableSetOf<Network>()
+    private var validatedDefaultNetwork: Network? = null
     private val networkLock = Any()
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private val shopContextRecoveryLock = Any()
@@ -1387,7 +1387,7 @@ open class MerchandiseControlApplication : Application() {
             capabilities?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true &&
                 capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
         fun publishNetworkAvailability() {
-            val isOnline = synchronized(networkLock) { validatedNetworks.isNotEmpty() }
+            val isOnline = synchronized(networkLock) { validatedDefaultNetwork != null }
             catalogSyncStateTracker.updateNetworkAvailability(isOnline)
         }
         val callback = object : ConnectivityManager.NetworkCallback() {
@@ -1397,12 +1397,8 @@ open class MerchandiseControlApplication : Application() {
             ) {
                 val validated = hasValidatedInternet(networkCapabilities)
                 val becameOnline = synchronized(networkLock) {
-                    val wasOffline = validatedNetworks.isEmpty()
-                    if (validated) {
-                        validatedNetworks.add(network)
-                    } else {
-                        validatedNetworks.remove(network)
-                    }
+                    val wasOffline = validatedDefaultNetwork == null
+                    validatedDefaultNetwork = network.takeIf { validated }
                     validated && wasOffline
                 }
                 publishNetworkAvailability()
@@ -1419,14 +1415,16 @@ open class MerchandiseControlApplication : Application() {
 
             override fun onLost(network: Network) {
                 synchronized(networkLock) {
-                    validatedNetworks.remove(network)
+                    if (validatedDefaultNetwork == network) {
+                        validatedDefaultNetwork = null
+                    }
                 }
                 publishNetworkAvailability()
             }
 
             override fun onUnavailable() {
                 synchronized(networkLock) {
-                    validatedNetworks.clear()
+                    validatedDefaultNetwork = null
                 }
                 publishNetworkAvailability()
             }
@@ -1435,10 +1433,7 @@ open class MerchandiseControlApplication : Application() {
             val activeNetwork = connectivityManager.activeNetwork
             val activeCapabilities = activeNetwork?.let(connectivityManager::getNetworkCapabilities)
             synchronized(networkLock) {
-                validatedNetworks.clear()
-                if (activeNetwork != null && hasValidatedInternet(activeCapabilities)) {
-                    validatedNetworks.add(activeNetwork)
-                }
+                validatedDefaultNetwork = activeNetwork?.takeIf { hasValidatedInternet(activeCapabilities) }
             }
             publishNetworkAvailability()
             connectivityManager.registerDefaultNetworkCallback(callback)
@@ -2494,7 +2489,7 @@ open class MerchandiseControlApplication : Application() {
         }
         networkCallback = null
         synchronized(networkLock) {
-            validatedNetworks.clear()
+            validatedDefaultNetwork = null
         }
     }
 
