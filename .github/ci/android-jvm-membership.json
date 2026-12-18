@@ -283,7 +283,15 @@
         },
         {
           "classname": "com.example.merchandisecontrolsplitview.ApplicationDefaultNetworkTest",
+          "name": "pendingOfflineHistorySaveIsAcknowledgedOnceAfterContextRecovery"
+        },
+        {
+          "classname": "com.example.merchandisecontrolsplitview.ApplicationDefaultNetworkTest",
           "name": "unvalidatedReplacementDefaultNetworkClearsOnlineState"
+        },
+        {
+          "classname": "com.example.merchandisecontrolsplitview.ApplicationDefaultNetworkTest",
+          "name": "validatedReplacementRecoversContextOnlyOnceDespiteRepeatedCallbacksAndOldNetworkLoss"
         },
         {
           "classname": "com.example.merchandisecontrolsplitview.ApplicationLocalIdentityTest",
@@ -940,6 +948,10 @@
         {
           "classname": "com.example.merchandisecontrolsplitview.data.CatalogAutoSyncCoordinatorTest",
           "name": "ordinaryAdvancedWindowGetsOnlyOneFreshSuccessorAfterEitherFlight"
+        },
+        {
+          "classname": "com.example.merchandisecontrolsplitview.data.CatalogAutoSyncCoordinatorTest",
+          "name": "pendingOfflineCatalogSaveResumesOnceWhenContextRecoveryOwnsReconnect"
         },
         {
           "classname": "com.example.merchandisecontrolsplitview.data.CheckedAuthSettingsTest",
@@ -4447,11 +4459,11 @@
         },
         {
           "classname": "com.example.merchandisecontrolsplitview.data.StorefrontProductPagingProjectionTest",
-          "name": "catalog search finds a product by its alternate name during ordinary use and recovery"
+          "name": "catalog rows use current price and relations while previous price loads per product"
         },
         {
           "classname": "com.example.merchandisecontrolsplitview.data.StorefrontProductPagingProjectionTest",
-          "name": "catalog rows use current price and relations while previous price loads per product"
+          "name": "catalog search finds a product by its alternate name during ordinary use and recovery"
         },
         {
           "classname": "com.example.merchandisecontrolsplitview.data.StorefrontProductPagingProjectionTest",
@@ -7706,7 +7718,7 @@
           "name": "visible summaries continue beyond one hundred without duplicate reload"
         }
       ],
-      "total": 1857,
+      "total": 1860,
       "class_count": 113,
       "allowed_skips": [
         {

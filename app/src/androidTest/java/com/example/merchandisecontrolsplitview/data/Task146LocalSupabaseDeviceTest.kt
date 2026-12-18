@@ -24,6 +24,7 @@ import io.github.jan.supabase.auth.providers.builtin.Email
 import io.github.jan.supabase.createSupabaseClient
 import io.github.jan.supabase.logging.LogLevel
 import io.github.jan.supabase.postgrest.Postgrest
+import io.github.jan.supabase.realtime.Realtime
 import java.io.File
 import java.io.IOException
 import java.net.InetSocketAddress
@@ -65,10 +66,12 @@ class Task146LocalSupabaseDeviceTest {
         val expectConditionalConflict = args.getString("task146ConditionalConflict") == "true"
         val expectNetworkReconnect = args.getString("task146NetworkReconnect") == "true"
         val saveWhileOffline = args.getString("task146NetworkReconnectWrite") == "true"
+        val recoverContext = args.getString("task146ReconnectContextRecovery") == "true"
         val readOnly = args.getString("task146ReadOnly") == "true"
         val specialized = listOf(expectAdminTombstone, expectConditionalConflict, expectNetworkReconnect).count { it }
         check(specialized < 2)
         check(!saveWhileOffline || (expectNetworkReconnect && !readOnly))
+        check(!recoverContext || saveWhileOffline)
         check(specialized == 0 || readOnly || saveWhileOffline)
         val secretInput = File(target.filesDir, "task146-supabase-$runId.json")
         val runRoot = File(target.cacheDir, "task146-supabase-${UUID.randomUUID()}")
@@ -97,6 +100,7 @@ class Task146LocalSupabaseDeviceTest {
                         codeVerifierCache = MemoryCodeVerifierCache()
                     }
                     install(Postgrest)
+                    if (recoverContext) install(Realtime)
                 }
                 try {
                     phase = "email_sign_in"
@@ -114,13 +118,14 @@ class Task146LocalSupabaseDeviceTest {
                             recoverRoom(context, db, reader, client, fixture, scope, prepare = true)
                             verifyValidatedNetworkReconnect(
                                 instrumentation, context, fixture, client, catalog, db, scope,
-                                File(target.filesDir, "task146-reconnect-$runId"), saveWhileOffline
+                                File(target.filesDir, "task146-reconnect-$runId"), saveWhileOffline, recoverContext
                             )
                         }
                         instrumentation.sendStatus(2, Bundle().apply {
                             putString("task146NetworkReconnectRoom", "PASS")
                             putString("task146NetworkReconnectResult", observed.toString())
                             if (saveWhileOffline) putString("task146NetworkReconnectWrite", "PASS")
+                            if (recoverContext) putString("task146ReconnectContextRecovery", "PASS")
                         })
                         return@withTimeout
                     }
@@ -270,7 +275,8 @@ class Task146LocalSupabaseDeviceTest {
         database: AppDatabase,
         scope: Task126OwnerStoreScope,
         control: File,
-        saveWhileOffline: Boolean
+        saveWhileOffline: Boolean,
+        recoverContext: Boolean
     ): JSONObject {
         val target = fixture.networkReconnect ?: fail("reconnect_fixture_missing")
         val id = target.productId
@@ -332,6 +338,7 @@ class Task146LocalSupabaseDeviceTest {
         var catalogCoordinator: CatalogAutoSyncCoordinator? = null
         var historyCoordinator: HistorySessionPushCoordinator? = null
         var registrationStarted = false
+        var contextObserverStarted = false
         try {
             install("database\$delegate", database)
             install("supabaseClient\$delegate", client)
@@ -355,6 +362,13 @@ class Task146LocalSupabaseDeviceTest {
             }
             ownedApp.shopContextRepository.refresh(fixture.owner)
             val shopContext = ownedApp.shopContextRepository.state.value
+            if (recoverContext) {
+                val identity = auth.localIdentity.value
+                probe(identity != null && identity.userId == fixture.owner && auth.isCurrentLocalIdentity(identity),
+                    "reconnect_context_identity_not_qualified")
+                val device = ownedApp.deviceInstallIdProvider.getOrCreate()
+                probe(device == database.syncEventDeviceStateDao().get()?.deviceId, "reconnect_context_device_mismatch")
+            }
             probe(shopContext.ownerUserId == fixture.owner && shopContext.activeShopId == shopId &&
                 shopContext.syncAllowed, "reconnect_shop_not_ready")
             val bound = repository.resolveBusinessDataScope(scope)
@@ -380,8 +394,32 @@ class Task146LocalSupabaseDeviceTest {
                 ?: fail("reconnect_initial_cursor_missing")
             val ready = JSONObject().put("pid", android.os.Process.myPid()).put("productId", id)
                 .put("updatedAt", v0).put("before", initialCursor).put("localProductId", ref.productId)
+            if (recoverContext) ready.put("contextRecovery", true)
             publish("prepared", ready)
             awaitNetwork(false)
+            val offlineContextEpoch = if (recoverContext) {
+                val contextOwner = ownedApp.shopContextRepository
+                withContext(Dispatchers.IO) { contextOwner.refresh(fixture.owner) }
+                val offlineContext = contextOwner.state.value
+                probe(offlineContext.ownerUserId == fixture.owner && offlineContext.activeShopId == shopId &&
+                    offlineContext.localAccessAllowed && !offlineContext.isLoading && !offlineContext.syncAllowed &&
+                    offlineContext.selectedShop?.canWrite == true, "reconnect_context_offline_authority_mismatch")
+                // The ordinary application observer must publish the qualified local-only
+                // scope and later react to the real context retry triggered by the OS callback.
+                contextObserverStarted = true
+                instrumentation.runOnMainSync { invoke("observeShopContextForRemoteComponents") }
+                withTimeout(25_000L) {
+                    while (true) {
+                        val state = tracker.businessDataScopeState.value
+                        val localProof = state.localAccessScope
+                        if (state.allowsLocalOperations && state.localWritesAllowed && !state.allowsCloudSync &&
+                            localProof != null && Task126OwnerStoreGate.validate(localProof, scope) ==
+                            Task126OwnerStoreGateDecision.Allowed) break
+                        delay(100)
+                    }
+                }
+                contextOwner.diagnosticShopEpoch()
+            } else null
             if (saveWhileOffline) {
                 val ackDomain = LOCAL_ACK_BODY_PREFIX + ShopSyncRowDomain.PRODUCTS.wireValue
                 val manifest = database.syncRecoveryManifestDao()
@@ -413,6 +451,7 @@ class Task146LocalSupabaseDeviceTest {
                 probe(ref.localChangeRevision == ref.lastSyncedLocalRevision &&
                     ref.remoteUpdatedAt?.let(::instant) == instant(v0) && !repository.hasCatalogCloudPendingWorkInclusive(), "reconnect_write_baseline_dirty")
                 val priorAck = manifest.get(baseline.generationId, ackDomain, id)
+                val saveStartedAt = System.currentTimeMillis()
                 repository.updateProductFromEditor(local, proposed)
                 val dirty = productRefs.getByRemoteId(id) ?: fail("reconnect_write_pending_ref_missing")
                 val pending = productIntent()
@@ -424,8 +463,17 @@ class Task146LocalSupabaseDeviceTest {
                     pending.intendedFields == listOf("productname") && pending.desired.productName == editedName &&
                     pending.dispatchOperationKeys.isEmpty() && repository.hasCatalogCloudPendingWorkInclusive(),
                     "reconnect_write_dirty_revision_mismatch")
-                publish("offline-saved", JSONObject(ready.toString()).put("pendingRevision", revision)
-                    .put("previousAckRevision", dirty.lastSyncedLocalRevision).put("productName", editedName))
+                val saved = JSONObject(ready.toString()).put("pendingRevision", revision)
+                    .put("previousAckRevision", dirty.lastSyncedLocalRevision).put("productName", editedName)
+                if (recoverContext) {
+                    probe(!ownedApp.shopContextRepository.state.value.syncAllowed &&
+                        tracker.businessDataScopeState.value.allowsLocalOperations &&
+                        tracker.businessDataScopeState.value.localWritesAllowed &&
+                        !tracker.businessDataScopeState.value.allowsCloudSync, "reconnect_context_save_not_local_only")
+                    saved.put("localOnlyScopeAtSave", true).put("offlineContextEpoch", requireNotNull(offlineContextEpoch))
+                        .put("saveStartedAtMs", saveStartedAt)
+                }
+                publish("offline-saved", saved)
 
                 val outside = await("offline-verified")
                 requireOfflineTransport()
@@ -439,6 +487,19 @@ class Task146LocalSupabaseDeviceTest {
                     "reconnect_write_changed_remotely_while_offline")
                 publish("restore", JSONObject().put("productId", id).put("pendingRevision", revision))
                 awaitNetwork(true)
+                if (recoverContext) {
+                    // No manual retry or reopen after reconnect. The real callback
+                    // must recover the context before admitting remote catalog work.
+                    withTimeout(75_000L) {
+                        while (ownedApp.shopContextRepository.state.value.let { current ->
+                                current.ownerUserId != fixture.owner || current.activeShopId != shopId ||
+                                    current.isLoading || !current.syncAllowed || !current.localAccessAllowed ||
+                                    !tracker.allowsBusinessDataScope(fixture.owner, current.selectedShop)
+                            }) delay(100)
+                    }
+                    probe(ownedApp.shopContextRepository.diagnosticShopEpoch() > requireNotNull(offlineContextEpoch),
+                        "reconnect_context_retry_epoch_not_advanced")
+                }
 
                 withTimeout(75_000L) {
                     while (productRefs.getByRemoteId(id)?.lastSyncedLocalRevision != revision ||
@@ -501,7 +562,12 @@ class Task146LocalSupabaseDeviceTest {
                     .put("ackRevision", clean.lastSyncedLocalRevision).put("operationKey", operationKey)
                     .put("sameGeneration", true).put("pendingAfter", false).put("fileBackedRoom", true)
                     .put("canonicalBodyDigest", canonicalBody.payloadDigest).put("sparseAckRetired", true)
-                    .put("eventReceipts", eventReceipts)
+                    .put("eventReceipts", eventReceipts).also { result ->
+                        if (recoverContext) result.put("localOnlyScopeAtSave", true)
+                            .put("offlineContextEpoch", requireNotNull(offlineContextEpoch))
+                            .put("contextReadyAfterReconnect", true)
+                            .put("recoveredContextEpoch", ownedApp.shopContextRepository.diagnosticShopEpoch())
+                    }
             }
             publish("offline", ready)
             val committed = await("remote")
@@ -545,6 +611,11 @@ class Task146LocalSupabaseDeviceTest {
                     instrumentation.runOnMainSync { invoke("unregisterNetworkAutoSyncTrigger") }
                 }
             } finally {
+                if (contextObserverStarted) {
+                    appScope.cancel()
+                    ownedApp.realtimeSessionSubscriber.shutdown()
+                    ownedApp.realtimeRefreshCoordinator.shutdown()
+                }
                 catalogCoordinator?.shutdown()
                 historyCoordinator?.shutdown()
                 authManager?.shutdown()

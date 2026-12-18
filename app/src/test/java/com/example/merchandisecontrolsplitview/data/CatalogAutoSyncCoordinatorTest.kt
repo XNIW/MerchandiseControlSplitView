@@ -1355,6 +1355,70 @@ class CatalogAutoSyncCoordinatorTest {
     }
 
     @Test
+    fun pendingOfflineCatalogSaveResumesOnceWhenContextRecoveryOwnsReconnect() = runTest {
+        val shop = selectedShop(SHOP_ID)
+        val ready = Task126BusinessDataScopeState.ready(task126ActiveOwnerStoreScope(USER_ID, shop))
+        val tracker = CatalogSyncStateTracker(ready).apply { updateNetworkAvailability(true) }
+        val repository = FakeCatalogAutoSyncRepository043().apply {
+            shouldBootstrap = false
+            hasPendingWork = false
+            clearPendingOnPush = true
+        }
+        val logs = mutableListOf<String>()
+        val coordinator = CatalogAutoSyncCoordinator(
+            repository = repository,
+            remote = FakeCatalogRemote043(),
+            priceRemote = FakePriceRemote043(),
+            syncEventRemote = FakeSyncEventRemote043(),
+            authFlow = MutableStateFlow(AuthState.SignedIn(USER_ID, null)),
+            selectedShopProvider = { shop },
+            syncStateTracker = tracker,
+            scope = backgroundScope,
+            debounceMs = 1L,
+            logger = { logs += it }
+        )
+        try {
+            runCurrent()
+            advanceTimeBy(2_000L); runCurrent()
+            check(!repository.hasPendingWork)
+            val initialWrites = repository.quickWithEventsCalls + repository.pushCalls
+
+            tracker.updateNetworkAvailability(false)
+            tracker.updateBusinessDataScopeState(ready.copy(
+                status = Task126BusinessDataScopeStatus.ERROR_RECOVERABLE,
+                errorCode = "shop_context_unavailable",
+                localAccessScope = ready.boundScope
+            ))
+            assertTrue(tracker.businessDataScopeState.value.allowsLocalOperations)
+            assertEquals(false, tracker.businessDataScopeState.value.allowsCloudSync)
+            repository.hasPendingWork = true
+            coordinator.onLocalProductChanged(7L)
+            advanceTimeBy(2_000L); runCurrent()
+            assertTrue(repository.hasPendingWork)
+            assertEquals(initialWrites, repository.quickWithEventsCalls + repository.pushCalls)
+            assertTrue(logs.any { it.contains("cycle=catalog_push") && it.contains("business_scope_blocked") })
+
+            // The application's network callback exits after starting context recovery.
+            // Its successful publication invokes onShopContextChanged, not onNetworkAvailable.
+            tracker.updateNetworkAvailability(true)
+            advanceTimeBy(2_000L); runCurrent()
+            assertEquals(initialWrites, repository.quickWithEventsCalls + repository.pushCalls)
+            tracker.updateBusinessDataScopeState(ready)
+            repeat(3) { coordinator.onShopContextChanged() }
+            advanceTimeBy(3_000L); runCurrent()
+            assertEquals("Retained offline Save must be dispatched exactly once on context readiness", initialWrites + 1,
+                repository.quickWithEventsCalls + repository.pushCalls)
+            assertEquals(false, repository.hasPendingWork)
+
+            repeat(3) { coordinator.onShopContextChanged() }
+            advanceTimeBy(3_000L); runCurrent()
+            assertEquals("Repeated ready signals must not duplicate the acknowledged Save", initialWrites + 1,
+                repository.quickWithEventsCalls + repository.pushCalls)
+            assertEquals(false, repository.hasPendingWork)
+        } finally { coordinator.shutdown() }
+    }
+
+    @Test
     fun `132 generic local catalog change pushes when baseline is usable and pending work exists`() = runTest {
         val repository = FakeCatalogAutoSyncRepository043().apply {
             shouldBootstrap = false

@@ -193,6 +193,11 @@ class CatalogAutoSyncCoordinator(
     fun onShopContextChanged() {
         scheduleBootstrap("shop_context_changed")
         scheduleSyncEventDrain("shop_context_changed")
+        if (pendingLocalCatalogPushSignal && syncStateTracker.networkAvailable.value == true) {
+            // Context recovery may have consumed the only network-available signal.
+            // Resume the existing Save intent only; the normal push rechecks scope and durable work.
+            schedulePushAfterBusy("local_catalog_commit_after_scope_resolution")
+        }
     }
 
     private fun scheduleSyncEventDrain(reason: String) {
