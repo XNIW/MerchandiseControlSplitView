@@ -665,7 +665,8 @@ internal fun DatabaseProductListSection(
                     }
                 }
 
-                items(products.itemCount, key = { idx -> products[idx]?.product?.id ?: "placeholder-$idx" }) { idx ->
+                // Resolving off-screen keys must not trigger Paging access hints.
+                items(products.itemCount, key = { idx -> products.peek(idx)?.product?.id ?: "placeholder-$idx" }) { idx ->
                     products[idx]?.let { details ->
                         val effectiveDetails = productDetailsOverrides[details.product.id] ?: details
                         val currentProduct = effectiveDetails.productWithCurrentPrices()
@@ -910,7 +911,8 @@ internal fun QualifiedCatalogReadScreen(
     Column(Modifier.fillMaxSize().padding(contentPadding).padding(horizontal = 20.dp)) {
         DatabaseSearchField(filter, stringResource(R.string.database_products_search_hint),
             onValueChange = onFilter, onClear = { onFilter("") })
-        if (page.request != request) {
+        val query = if (request.exact) filter else filter.trim().ifEmpty { null }
+        if (page.request != request || query != request.filter) {
             CircularProgressIndicator(Modifier.align(Alignment.CenterHorizontally))
         } else {
             LazyColumn(Modifier.weight(1f).fillMaxWidth().testTag("database-product-list"),

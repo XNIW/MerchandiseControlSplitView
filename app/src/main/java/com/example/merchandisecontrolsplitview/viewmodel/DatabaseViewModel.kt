@@ -117,7 +117,12 @@ sealed interface StagedProductImageState {
 }
 
 sealed interface ScannedBarcodeLookupResult {
-    data class Resolved(val destination: Product?) : ScannedBarcodeLookupResult
+    data class Resolved(val destination: Product) : ScannedBarcodeLookupResult
+    data object AbsentOffline : ScannedBarcodeLookupResult
+    class VerifyOnline internal constructor(
+        internal val owner: com.example.merchandisecontrolsplitview.pos.PosScope
+    ) : ScannedBarcodeLookupResult
+    data object VerificationRequired : ScannedBarcodeLookupResult
     data object StaleScope : ScannedBarcodeLookupResult
     data object Failed : ScannedBarcodeLookupResult
 }
@@ -409,7 +414,15 @@ class DatabaseViewModel(
 
     fun consumeUiState() { _uiState.value = UiState.Idle }
     fun consumeStorefrontImportSummary() { _storefrontImportSummary.value = null }
-    private val _filter = MutableStateFlow<String?>(null)
+    internal data class CatalogInput(
+        val key: LocalBusinessPresentationKey?, val value: String?, val exact: Boolean = false
+    ) {
+        fun forScope(current: LocalBusinessPresentationKey?) = value.takeIf { current == key }
+    }
+
+    private val _filter = MutableStateFlow(CatalogInput(null, null))
+    internal val catalogInput = _filter.asStateFlow()
+    internal fun visibleFilter(input: CatalogInput): String? = input.forScope(localReadGate.snapshot().key)
     private val productDetailsOverrideMutex = Mutex()
     private val _productDetailsOverrides = MutableStateFlow<Map<Long, ProductWithDetails>>(emptyMap())
     val productDetailsOverrides: StateFlow<Map<Long, ProductWithDetails>> =
@@ -535,8 +548,17 @@ class DatabaseViewModel(
     private var storefrontSummaryJob: Job? = null
     private var storefrontEditorJob: Job? = null
     private var storefrontMutationJob: Job? = null
+    private var previewAnchor: Pair<String?, String>? = null
+
+    internal fun resumeCatalog(filter: String, barcode: String?, exact: Boolean) {
+        _filter.value = CatalogInput(localReadGate.snapshot().key, filter.ifBlank { null }, exact)
+        previewAnchor = barcode?.takeUnless { exact }?.let { filter.trim().ifEmpty { null } to it }
+        if (previewAnchor != null) _storefrontPagingRefresh.value += 1
+    }
+
     private val _storefrontPagingRefresh = MutableStateFlow(0L)
-    val filter: StateFlow<String?> = _filter.asStateFlow()
+    val filter: StateFlow<String?> = _filter.map { it.value }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
     private val _supplierCatalogQuery = MutableStateFlow("")
     private val _supplierCatalogRefresh = MutableStateFlow(0)
@@ -556,16 +578,32 @@ class DatabaseViewModel(
         refreshFlow = _categoryCatalogRefresh
     )
 
-    internal val appliedProductFilter: StateFlow<String?> = filter
-        .transformLatest { rawQuery ->
-            val normalized = rawQuery?.trim()?.takeIf(String::isNotEmpty)
-            if (normalized != null) {
+    private data class Search(val text: String?, val waiting: Boolean = false,
+                              val key: LocalBusinessPresentationKey? = null, val exact: Boolean = false)
+
+    // L'input invalida subito la ricerca precedente, incluso il passaggio A → B → A.
+    // Solo la nuova lettura attende il debounce. La cancellazione è immediata.
+    private val catalogSearch = _filter.map { if (it.exact) it else it.copy(value = it.value?.trim()?.takeIf(String::isNotEmpty)) }
+        .distinctUntilChanged().transformLatest { normalized ->
+            if (normalized.value != null && !normalized.exact) {
+                emit(Search(normalized.value, waiting = true, key = normalized.key))
                 delay(PRODUCT_SEARCH_DEBOUNCE_MS)
             }
-            emit(normalized)
-        }
-        .distinctUntilChanged()
+            emit(Search(normalized.forScope(localReadGate.snapshot().key), key = normalized.key, exact = normalized.exact))
+        }.stateIn(viewModelScope, SharingStarted.Eagerly, Search(null))
+
+    internal val appliedInput = catalogSearch.filterNot { it.waiting }
+        .map { CatalogInput(it.key, it.text, it.exact) }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, CatalogInput(null, null))
+    internal val appliedProductFilter: StateFlow<String?> = appliedInput.map { it.value }
         .stateIn(viewModelScope, SharingStarted.Eagerly, null)
+
+    internal fun observeCatalogCopy(): Flow<CatalogCopy?> = localReadGate.observe<CatalogCopy?>(null) {
+        val scope = localReadGate.snapshot().state?.boundScope
+        if (scope != null && repository is DefaultInventoryRepository)
+            repository.observeCatalogCopy(scope).catch { emit(CatalogCopy.UNAVAILABLE) }
+        else flowOf(null)
+    }
 
     internal fun observeQualifiedCatalog(
         key: LocalBusinessPresentationKey,
@@ -573,8 +611,11 @@ class DatabaseViewModel(
         pageSelection: StateFlow<QualifiedCatalogRequest?>
     ): Flow<QualifiedCatalogPage?> {
         val local = repository as? DefaultInventoryRepository ?: return flowOf(null)
-        val requests = combine(appliedProductFilter, pageSelection) { filter, selected ->
-            selected?.takeIf { it.filter == filter } ?: QualifiedCatalogRequest(filter, 0)
+        val requests = combine(catalogSearch, pageSelection) { search, selected ->
+            if (search.key != key) QualifiedCatalogRequest(null, 0)
+            else if (search.exact) QualifiedCatalogRequest(search.text, 0, exact = true)
+            else if (search.waiting) QualifiedCatalogRequest(search.text, 0, pending = true)
+            else selected?.takeIf { it.filter == search.text } ?: QualifiedCatalogRequest(search.text, 0)
         }.distinctUntilChanged()
         return local.observeQualifiedCatalog(scope, requests).map { page ->
             page?.takeIf { localReadGate.snapshot().key == key }
@@ -583,20 +624,39 @@ class DatabaseViewModel(
 
     val pager = localReadGate.observe(PagingData.empty<ProductWithDetails>()) {
       combine(
-        appliedProductFilter,
+        catalogSearch,
         _storefrontListFilter,
         _storefrontFilteredProductIds,
         _productImageScopeEpoch,
         _storefrontPagingRefresh
     ) { filterStr, storefrontFilter, productIds, _, _ ->
         Triple(filterStr, storefrontFilter, productIds)
-    }.flatMapLatest { (filterStr, storefrontFilter, productIds) ->
+    }.flatMapLatest { (search, storefrontFilter, productIds) ->
+        if (search.waiting) return@flatMapLatest flowOf(PagingData.empty<ProductWithDetails>(
+            sourceLoadStates = LoadStates(LoadState.Loading, LoadState.NotLoading(false), LoadState.NotLoading(false))
+        ))
+        val filterStr = search.text.takeIf { search.key == localReadGate.snapshot().key }
         val remoteFilter = storefrontFilter.toSummaryFilter()
         val shopId = storefrontScopeProvider()?.second
         val admission = localReadGate.snapshot()
-        Pager(PagingConfig(pageSize = 20, initialLoadSize = 20)) {
+        val anchor = previewAnchor?.takeIf {
+            search.key == admission.key && it.first == filterStr && storefrontFilter == StorefrontListFilter.ALL
+        }
+        val position = if (anchor != null && repository is DefaultInventoryRepository) {
+            try {
+                localReadGate.runReadIfCurrent(admission) { repository.catalogPosition(filterStr, anchor.second) }
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (_: Exception) { null }
+        } else null
+        if (anchor != null && previewAnchor === anchor) previewAnchor = null
+        Pager(PagingConfig(pageSize = 20, initialLoadSize = 20, prefetchDistance = 5, maxSize = 100,
+            enablePlaceholders = false), initialKey = position) {
           localReadGate.pagingSource(admission) {
-            if (remoteFilter != null &&
+            if (search.exact && filterStr != null && repository is DefaultInventoryRepository &&
+                storefrontFilter == StorefrontListFilter.ALL) {
+                repository.exactCatalogPage(filterStr)
+            } else if (remoteFilter != null &&
                 shopId != null &&
                 storefrontEnabled &&
                 storefrontRemote.isConfigured &&
@@ -623,6 +683,15 @@ class DatabaseViewModel(
     }.cachedIn(viewModelScope)
 
     init {
+        viewModelScope.launch {
+            localReadGate.presentationKeys().collect { key ->
+                val previous = _filter.value
+                if (previous.key != key && _filter.compareAndSet(previous, CatalogInput(key, null))) {
+                    previewAnchor = null
+                    activeScan = null
+                }
+            }
+        }
         observeRemoteAppliedProductIds()
         observeProductImageScope()
         observeLocalEditorAuthority()
@@ -1719,21 +1788,79 @@ class DatabaseViewModel(
         }
     }
 
-    suspend fun lookupScannedBarcode(
-        barcode: String,
-        expectedScopeEpoch: Long
-    ): ScannedBarcodeLookupResult = try {
-        val product = repository.findProductByBarcode(barcode)
-        if (expectedScopeEpoch != productImageScopeGeneration) {
-            ScannedBarcodeLookupResult.StaleScope
-        } else {
-            ScannedBarcodeLookupResult.Resolved(product)
-        }
-    } catch (cancelled: CancellationException) {
-        throw cancelled
-    } catch (_: Exception) {
-        ScannedBarcodeLookupResult.Failed
+    internal class ScanTicket(
+        val epoch: Long, val admission: LocalBusinessReadSnapshot, val editorSession: Long
+    ) {
+        var complete = false
+        var cameraId: String? = java.util.UUID.randomUUID().toString()
+        val localOnly get() = admission.state?.status == Task126BusinessDataScopeStatus.UNMANAGED_ALLOWED
     }
+    private var activeScan: ScanTicket? = null
+
+    internal fun beginScan(): ScanTicket =
+        ScanTicket(productImageScopeGeneration, localReadGate.snapshot(), _productEditorSessionId.value)
+            .also { activeScan = it }
+
+    internal fun consumeCamera(id: String?): ScanTicket? {
+        val scan = activeScan ?: return null
+        if (id == null || scan.cameraId != id) return null
+        scan.cameraId = null
+        return scan.takeIf(::scanIsCurrent)
+    }
+
+    internal fun scanIsCurrent(ticket: ScanTicket): Boolean =
+        ticket === activeScan && ticket.epoch == productImageScopeGeneration &&
+            ticket.editorSession == _productEditorSessionId.value && _productEditorTarget.value == null &&
+            localReadGate.isCurrent(ticket.admission)
+
+    suspend fun lookupScannedBarcode(barcode: String, expectedScopeEpoch: Long): ScannedBarcodeLookupResult {
+        if (expectedScopeEpoch != productImageScopeGeneration) return ScannedBarcodeLookupResult.StaleScope
+        return lookupScannedBarcode(barcode, beginScan())
+    }
+
+    internal suspend fun lookupScannedBarcode(barcode: String, ticket: ScanTicket): ScannedBarcodeLookupResult {
+        if (!scanIsCurrent(ticket)) return ScannedBarcodeLookupResult.StaleScope
+        if (barcode.isBlank()) return ScannedBarcodeLookupResult.Failed
+        // Il valore assente è un risultato della query. Un volo invalidato
+        // restituisce invece null e non autorizza mai una nuova scheda.
+        return try {
+            val result = localReadGate.runReadIfCurrent(ticket.admission) {
+                val row = repository.findProductByBarcode(barcode)
+                val bound = ticket.admission.state?.boundScope
+                ticket.complete = ticket.localOnly || (row == null && bound != null &&
+                    repository is DefaultInventoryRepository && repository.catalogCopy(bound) == CatalogCopy.COMPLETE)
+                when {
+                    row == null -> ScannedBarcodeLookupResult.VerificationRequired
+                    row.barcode == barcode -> ScannedBarcodeLookupResult.Resolved(row)
+                    else -> ScannedBarcodeLookupResult.Failed
+                }
+            }
+            when {
+                result == null || !scanIsCurrent(ticket) -> ScannedBarcodeLookupResult.StaleScope
+                result == ScannedBarcodeLookupResult.VerificationRequired &&
+                    canCreateAfterOfflineMiss(ticket) -> ScannedBarcodeLookupResult.AbsentOffline
+                result == ScannedBarcodeLookupResult.VerificationRequired &&
+                    ticket.admission.state?.boundScope != null -> {
+                    val scope = merchandiseApplication.currentPosScope()
+                    if (scope != null && scope == merchandiseApplication.currentCatalogScope() && scanIsCurrent(ticket))
+                        ScannedBarcodeLookupResult.VerifyOnline(scope)
+                    else ScannedBarcodeLookupResult.VerificationRequired
+                }
+                else -> result
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            if (scanIsCurrent(ticket)) ScannedBarcodeLookupResult.Failed else ScannedBarcodeLookupResult.StaleScope
+        }
+    }
+
+    internal fun canCreateAfterRemoteMiss(ticket: ScanTicket): Boolean =
+        ticket.complete && scanIsCurrent(ticket) && localReadGate.isWriteCurrent(ticket.admission)
+
+    internal fun canCreateAfterOfflineMiss(ticket: ScanTicket): Boolean =
+        canCreateAfterRemoteMiss(ticket) &&
+            (ticket.localOnly || merchandiseApplication.catalogSyncStateTracker.networkAvailable.value == false)
 
     suspend fun hasSyncedProductImageReference(productId: Long): Boolean =
         productId > 0L && repository.hasSyncedProductRemoteRef(productId)
@@ -2302,6 +2429,7 @@ class DatabaseViewModel(
                     val oldScope = previousScope
                     previousScope = currentScope
                     currentProductImageScope = currentScope
+                    if (oldScope != currentScope) previewAnchor = null
                     if (oldScope == null) {
                         if (currentScope.accountId.isNotBlank()) {
                             recoverPendingStagedProductImages(
@@ -2620,8 +2748,9 @@ class DatabaseViewModel(
     }
 
     fun setFilter(text: String) {
+        previewAnchor = null
         MobileSyncInteractionTestHooks.emit(Event.FILTER_INPUT, detail = text)
-        _filter.value = text.ifBlank { null }
+        _filter.value = CatalogInput(localReadGate.snapshot().key, text.ifBlank { null })
     }
 
     private fun catalogSectionState(

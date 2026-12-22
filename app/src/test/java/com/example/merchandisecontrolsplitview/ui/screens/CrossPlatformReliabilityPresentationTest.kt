@@ -93,6 +93,18 @@ class CrossPlatformReliabilityPresentationTest {
     }
 
     @Test
+    fun manualGridExcludesOnlyTheEditedPosition() {
+        val identical = listOf("a", "000042")
+        val rows = listOf(listOf("name", "barcode"), identical, identical)
+        assertEquals(1, manualBarcodeIndex(rows, "000042", except = 0))
+        assertEquals(0, manualBarcodeIndex(rows, "000042", except = 1))
+        assertEquals(-1, manualBarcodeIndex(rows, "42"))
+        val large = listOf(listOf("barcode")) + List(40_000) { listOf(it.toString()) }
+        assertEquals(39_999, manualBarcodeIndex(large, "39999"))
+        assertEquals(-1, manualBarcodeIndex(large, "39999", except = 39_999))
+    }
+
+    @Test
     fun `save and dismiss remain blocked throughout cancellable image upload phases`() {
         for (phase in listOf(
             ProductImageMutationPhase.PREPROCESSING,

@@ -892,4 +892,14 @@
     <string name="local_store_open_details">Phase: opening the local database\nReason: %1$s\nApp version: %2$s</string>
     <string name="local_store_open_failed_reason">Database access failed</string>
     <string name="local_store_open_unknown_reason">Local database unavailable</string>
+    <string name="catalog_verification_required">Online verification required. The code was not found in the local copy.</string>
+    <string name="catalog_missing_offline">Code missing from the offline copy. A new product will be pending sync.</string>
+    <string name="catalog_partial">Partial catalog · Read only</string>
+    <string name="catalog_unavailable">Connect to update the catalog</string>
+    <string name="catalog_denied">Access unavailable. Check your account and permissions.</string>
+    <string name="catalog_verifying">Checking online</string>
+    <string name="catalog_no_match">No matching products</string>
+    <string name="catalog_received">Updated at %1$s</string>
+    <string name="catalog_search">Search catalog</string>
+    <string name="catalog_stock">Stock</string>
 </resources>

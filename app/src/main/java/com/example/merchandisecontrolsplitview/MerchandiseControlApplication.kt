@@ -575,6 +575,33 @@ open class MerchandiseControlApplication : Application() {
         return PosScope(identity.userId, shopId, device, identity.authGeneration, generation)
     }
 
+    internal fun currentCatalogScope(): PosScope? {
+        val scope = currentPosScope() ?: return null
+        val shop = shopContextRepository.state.value.selectedShop ?: return null
+        return scope.takeIf { shop.shopId == it.shopId && shop.role in setOf("shop_owner", "shop_manager") }
+    }
+
+    internal val catalogPreview by lazy {
+        supabaseClient?.let { client ->
+            com.example.merchandisecontrolsplitview.data.CatalogPreviewRepository(
+                com.example.merchandisecontrolsplitview.data.catalogPreviewInvoker(client),
+                ::currentCatalogScope,
+                deviceStatus = { scope ->
+                    shopDeviceRegistrationRemoteDataSource
+                        .shopDeviceStatusForShop(scope.shopId, "catalog_preview").getOrThrow()
+                }
+            ) { denied ->
+                if (currentCatalogScope() == denied && shopContextRepository.rejectCatalogAccess(
+                        denied.principalId, denied.shopId, denied.deviceIdentifier)) {
+                    val tracker = catalogSyncStateTracker
+                    tracker.updateBusinessDataScopeState(tracker.businessDataScopeState.value.copy(
+                        status = Task126BusinessDataScopeStatus.ERROR_RECOVERABLE, localAccessScope = null,
+                        errorCode = "shop_context_unavailable", localReadsAllowed = false, localWritesAllowed = false))
+                }
+            }
+        }
+    }
+
     internal val posSalesViewModelFactory by lazy {
         val isCurrent: (PosScope) -> Boolean = { scope ->
             currentPosScope() == scope && catalogSyncStateTracker.networkAvailable.value == true

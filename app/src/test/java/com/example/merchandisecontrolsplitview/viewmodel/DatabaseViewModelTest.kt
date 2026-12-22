@@ -874,6 +874,47 @@ class DatabaseViewModelTest {
     }
 
     @Test
+    fun onlineMissChecksRemoteScopeWithoutHoldingLocalRead() = runTest {
+        val auth = MutableStateFlow<AuthState>(AuthState.SignedIn("r4-owner", null))
+        val shop = MutableStateFlow(shopContext("r4-owner", "r4-shop"))
+        val ownedApp = scopedImageApplication(auth, shop)
+        val tracker = CatalogSyncStateTracker(Task126BusinessDataScopeState.ready(
+            task126ActiveOwnerStoreScope("r4-owner", shop.value.selectedShop)))
+        tracker.updateNetworkAvailability(true)
+        every { ownedApp.catalogSyncStateTracker } returns tracker
+        every { ownedApp.currentPosScope() } returns null
+        val vm = DatabaseViewModel(ownedApp, repository, mockk<ProductImageService>(relaxed = true),
+            storefrontEnabled = false)
+        coEvery { repository.findProductByBarcode("000001") } returns null
+        assertEquals(ScannedBarcodeLookupResult.VerificationRequired,
+            vm.lookupScannedBarcode("000001", vm.beginScan()))
+        io.mockk.verify(atLeast = 1) { ownedApp.currentPosScope() }
+    }
+
+    @Test
+    fun newerScanAndOpeningAnEditorSupersedePendingScans() = runTest {
+        val epoch = viewModel.currentProductImageScopeEpoch()
+        val second = sampleProduct(id = 9L, barcode = "000040")
+        val deferred = CompletableDeferred<Product?>()
+        coEvery { repository.findProductByBarcode("000001") } coAnswers { deferred.await() }
+        coEvery { repository.findProductByBarcode("000040") } returns second
+        val earlier = async { viewModel.lookupScannedBarcode("000001", epoch) }
+        runCurrent()
+        assertEquals(ScannedBarcodeLookupResult.Resolved(second), viewModel.lookupScannedBarcode("000040", epoch))
+        deferred.complete(null)
+        assertEquals(ScannedBarcodeLookupResult.StaleScope, earlier.await())
+
+        val pending = CompletableDeferred<Product?>()
+        coEvery { repository.findProductByBarcode("000002") } coAnswers { pending.await() }
+        val late = async { viewModel.lookupScannedBarcode("000002", epoch) }
+        runCurrent()
+        viewModel.openProductEditor(second)
+        pending.complete(null)
+        assertEquals(ScannedBarcodeLookupResult.StaleScope, late.await())
+        assertEquals(second, viewModel.productEditorTarget.value)
+    }
+
+    @Test
     fun `new product staged image survives save failure and transfers once after retry`() = runTest {
         val prepared = PreparedProductImage(
             main = PreparedProductImageVariant(
@@ -1138,6 +1179,25 @@ class DatabaseViewModelTest {
         assertTrue(stagedFile.isFile)
         assertArrayEquals(bytes, stagedFile.readBytes())
         assertTrue(stagedFile.delete())
+    }
+
+    @Test
+    fun catalogInputIsRestrictedToTheSamePresentation() {
+        val first = viewModel.beginScan().cameraId
+        val second = viewModel.beginScan().cameraId
+        assertNull(viewModel.consumeCamera(first))
+        assertNotNull(viewModel.consumeCamera(second))
+        assertNull(viewModel.consumeCamera(second))
+        viewModel.resumeCatalog(" 000041 ", null, exact = true)
+        assertEquals(" 000041 ", viewModel.catalogInput.value.value)
+        assertTrue(viewModel.catalogInput.value.exact)
+        viewModel.setFilter(" 000041 ")
+        assertFalse(viewModel.catalogInput.value.exact)
+        val key = LocalBusinessPresentationKey("owner", 4L, "shop", "local", 1, 1, 3)
+        val input = DatabaseViewModel.CatalogInput(key, "000041")
+        assertEquals("000041", input.forScope(key))
+        for (different in listOf(null, key.copy(authGeneration = 5L), key.copy(owner = "other"),
+            key.copy(store = "second"), key.copy(epoch = 4))) assertNull(input.forScope(different))
     }
 
     @Test

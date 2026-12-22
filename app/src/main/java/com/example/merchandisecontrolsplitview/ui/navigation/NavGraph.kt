@@ -579,8 +579,19 @@ internal fun AppShellNavGraphContent(
                 val boundKey = routePresentationBindings[backStackEntry.id]
                 val pageSelection = remember(catalogKey) { MutableStateFlow<QualifiedCatalogRequest?>(null) }
                 var ordinaryCatalogAdmitted by remember(catalogKey) { mutableStateOf(false) }
+                val scopedCatalog = businessContentAllowed && authEnabled && catalogViewModel != null &&
+                    catalogKey != null && shopContext.selectedShop != null
+                val copy = if (scopedCatalog) key(catalogKey) {
+                    val source = remember(catalogViewModel) { requireNotNull(catalogViewModel).observeCatalogCopy() }
+                    source.collectAsState(initial = null).value
+                } else null
+                var previewPosition by remember(posScope) { mutableStateOf<Triple<String, String?, Boolean>?>(null) }
+                val firstCopy = scopedCatalog && copy == com.example.merchandisecontrolsplitview.data.CatalogCopy.INITIAL
+                val checkingCopy = scopedCatalog && (copy == null ||
+                    copy == com.example.merchandisecontrolsplitview.data.CatalogCopy.UNAVAILABLE)
+                val ordinary = businessContentAllowed && !firstCopy && !checkingCopy
                 SideEffect {
-                    if (businessContentAllowed && (boundKey == null || boundKey == catalogKey)) {
+                    if (ordinary && (boundKey == null || boundKey == catalogKey)) {
                         ordinaryCatalogAdmitted = true
                     }
                 }
@@ -595,8 +606,24 @@ internal fun AppShellNavGraphContent(
                         page
                     }
                 } else null
+                // Nessun dato Room o editor viene montato nel percorso di anteprima.
+                if ((firstCopy || (!businessContentAllowed && !ordinaryCatalogAdmitted)) && readOnlyCatalog == null &&
+                    posScope != null && (boundKey == null || boundKey == catalogKey) &&
+                    businessDataScopeState.status in setOf(Task126BusinessDataScopeStatus.CHECKING,
+                        Task126BusinessDataScopeStatus.ERROR_RECOVERABLE, Task126BusinessDataScopeStatus.READY) &&
+                    app.currentCatalogScope() == posScope) {
+                    key(posScope) {
+                        Surface(Modifier.fillMaxSize().padding(innerPadding)) {
+                            com.example.merchandisecontrolsplitview.ui.screens.CatalogPreview(app, posScope,
+                                position = { filter, barcode, exact ->
+                                    if (app.currentCatalogScope() == posScope) previewPosition = Triple(filter, barcode, exact)
+                                })
+                        }
+                    }
+                    return@composable
+                }
                 BusinessRouteContent(
-                    screen = Screen.Database, allowed = businessContentAllowed || readOnlyCatalog != null,
+                    screen = Screen.Database, allowed = ordinary || readOnlyCatalog != null,
                     currentKey = presentationKey,
                     admittedKey = routePresentationBindings[backStackEntry.id],
                     onAdmitted = { routePresentationBindings[backStackEntry.id] = it },
@@ -606,8 +633,16 @@ internal fun AppShellNavGraphContent(
                     onDetails = { navigateToRootTab(navController, rootTabs.first { it.screen == Screen.Options }) }
                 ) {
                 val dbViewModel = dbViewModel ?: return@BusinessRouteContent
-                if (businessContentAllowed || ordinaryCatalogAdmitted) {
-                    val ordinaryVisible = businessContentAllowed && LocalBusinessRouteVisible.current
+                if (ordinary || ordinaryCatalogAdmitted) {
+                    if (ordinary && previewPosition != null) {
+                        LaunchedEffect(posScope, previewPosition) {
+                            val position = previewPosition ?: return@LaunchedEffect
+                            previewPosition = null
+                            if (posScope != null && app.currentCatalogScope() == posScope)
+                                dbViewModel.resumeCatalog(position.first, position.second, position.third)
+                        }
+                    }
+                    val ordinaryVisible = ordinary && LocalBusinessRouteVisible.current
                     Box(Modifier.fillMaxSize()
                         .graphicsLayer { alpha = if (ordinaryVisible) 1f else 0f }
                         .then(if (ordinaryVisible) Modifier else Modifier.clearAndSetSemantics { })
@@ -618,10 +653,13 @@ internal fun AppShellNavGraphContent(
                     }
                 }
                 if (!businessContentAllowed && readOnlyCatalog != null) {
-                    val rawFilter by dbViewModel.filter.collectAsState()
-                    val appliedFilter by dbViewModel.appliedProductFilter.collectAsState()
+                    val rawFilter = dbViewModel.visibleFilter(dbViewModel.catalogInput.collectAsState().value)
+                    val applied by dbViewModel.appliedInput.collectAsState()
+                    val appliedFilter = dbViewModel.visibleFilter(applied)
                     val selectedPage by pageSelection.collectAsState()
-                    val request = selectedPage?.takeIf { it.filter == appliedFilter }
+                    val request = if (applied.exact && appliedFilter != null)
+                        QualifiedCatalogRequest(appliedFilter, 0, exact = true)
+                    else selectedPage?.takeIf { it.filter == appliedFilter && !it.exact }
                         ?: QualifiedCatalogRequest(appliedFilter, 0)
                     Surface(Modifier.fillMaxSize()) {
                         QualifiedCatalogReadScreen(innerPadding, readOnlyCatalog, request, rawFilter.orEmpty(),

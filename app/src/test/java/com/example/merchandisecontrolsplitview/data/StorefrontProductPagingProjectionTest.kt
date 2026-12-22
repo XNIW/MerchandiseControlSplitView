@@ -149,6 +149,49 @@ class StorefrontProductPagingProjectionTest {
         observer.cancel()
     }
 
+    @Test
+    fun localCatalogHasLiteralUnicodeSearchAndBarcodeOrder() = runTest {
+        val supplierId = db.supplierDao().insert(Supplier(name = "Terra 876"))
+        val categoryId = db.categoryDao().insert(Category(name = "茶具 765"))
+        (41 downTo 1).forEach { i ->
+            val code = i.toString().padStart(6, '0')
+            db.productDao().insert(product(code, if (i == 41) "CAFE\u0301 70%_X" else "Prodotto").copy(
+                supplierId = supplierId.takeIf { i == 41 }, categoryId = categoryId.takeIf { i == 41 },
+                secondProductName = "青柠".takeIf { i == 41 }, itemNumber = "LOT-99".takeIf { i == 41 }))
+        }
+        suspend fun first(query: String?): List<String> {
+            val page = repository.getCurrentDetailsPaged(query, null).load(refresh()) as PagingSource.LoadResult.Page
+            return page.data.map { it.product.barcode }
+        }
+        assertEquals((1..20).map { it.toString().padStart(6, '0') }, first(null))
+        assertEquals((21..40).map { it.toString().padStart(6, '0') },
+            db.productDao().getCurrentDetailsPage(null, 20, 20).map { it.product.barcode })
+        for (text in listOf("000041", " Café ", "%", "_", "青柠", "lot-99", "876", "茶具", "765")) {
+            assertEquals(text, listOf("000041"), first(text))
+        }
+        assertEquals(emptyList<String>(), first("cafe"))
+        assertEquals("000041", db.productDao().findByBarcode("000041")?.barcode)
+        assertNull(db.productDao().findByBarcode("41"))
+        val source = repository.getCurrentDetailsPaged("Prodotto", null)
+        val a = source.load(refresh()) as PagingSource.LoadResult.Page
+        val b = source.load(PagingSource.LoadParams.Append(requireNotNull(a.nextKey), 20, false))
+            as PagingSource.LoadResult.Page
+        assertEquals((1..40).map { it.toString().padStart(6, '0') }, (a.data + b.data).map { it.product.barcode })
+        assertNull(b.nextKey)
+        val back = source.load(PagingSource.LoadParams.Prepend(requireNotNull(b.prevKey), 20, false))
+            as PagingSource.LoadResult.Page
+        assertEquals(a.data, back.data)
+        val invalidated = CompletableDeferred<Unit>()
+        source.registerInvalidatedCallback { invalidated.complete(Unit) }
+        db.productDao().insert(product("000042", "\uF900"))
+        withContext(Dispatchers.IO) { withTimeout(5_000) { invalidated.await() } }
+        assertEquals(listOf("000042"), first("豈"))
+        assertEquals(listOf("000042"), first("\uF900"))
+        assertEquals(listOf("000041"), first("café"))
+        assertEquals(listOf("000041"), first("CAFE\u0301"))
+        assertEquals(listOf("000041"), first("TERra"))
+    }
+
     private fun refresh() = PagingSource.LoadParams.Refresh<Int>(
         key = null,
         loadSize = 20,
