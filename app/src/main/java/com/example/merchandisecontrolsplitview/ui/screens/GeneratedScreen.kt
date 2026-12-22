@@ -85,6 +85,7 @@ import com.example.merchandisecontrolsplitview.util.validateOptionalUserPriceInp
 import com.example.merchandisecontrolsplitview.util.validateOptionalUserQuantityInput
 import com.example.merchandisecontrolsplitview.util.getLocalizedHeader
 import com.example.merchandisecontrolsplitview.viewmodel.DatabaseViewModel
+import com.example.merchandisecontrolsplitview.viewmodel.ScannedBarcodeLookupResult
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Error
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -538,38 +539,73 @@ fun GeneratedScreen(
         requestGeneratedExit(GeneratedExitReason.SystemBack)
     }
 
+    var pendingScan by remember(databaseViewModel) { mutableStateOf<PendingScan?>(null) }
+    pendingScan?.takeIf { isManualEntry && !showManualEntryDialog }?.let { pending ->
+        CatalogScanDialog(pending, databaseViewModel, { pendingScan = null }) { code ->
+            scope.launch {
+                val fresh = databaseViewModel.lookupScannedBarcode(code, pending.ticket)
+                if (!databaseViewModel.scanIsCurrent(pending.ticket) || showManualEntryDialog ||
+                    !isManualEntry || excelData.firstOrNull()?.contains("barcode") != true) return@launch
+                val index = manualBarcodeIndex(excelData, code)
+                if (index < 0 && fresh !is ScannedBarcodeLookupResult.Resolved &&
+                    !(fresh is ScannedBarcodeLookupResult.VerifyOnline && fresh.owner == pending.owner &&
+                        databaseViewModel.canCreateAfterRemoteMiss(pending.ticket))) return@launch
+                productToEditIndex = index.takeIf { it >= 0 }
+                productDataToPrefill = (fresh as? ScannedBarcodeLookupResult.Resolved)?.destination?.takeIf { index < 0 }
+                scannedBarcodeForManualAdd = code.takeIf { index < 0 && productDataToPrefill == null }
+                showManualEntryDialog = true
+            }
+        }
+    }
+    var cameraTicket by rememberSaveable(entryUid) { mutableStateOf<String?>(null) }
+    val scanFailure = stringResource(R.string.scanner_product_lookup_failed)
+    val scanNeedsVerification = stringResource(R.string.catalog_verification_required)
     val scanLauncher = rememberLauncherForActivityResult(ScanContract()) { result ->
+        val camera = databaseViewModel.consumeCamera(cameraTicket)
+        cameraTicket = null
         result?.contents?.let { code ->
             if (isManualEntry) {
-                val header = excelData.firstOrNull() ?: return@let
-                val barcodeIndex = header.indexOf("barcode")
-                if (barcodeIndex == -1) return@let
-
-                val rowIndex = excelData.drop(1).indexOfFirst { it.getOrNull(barcodeIndex) == code }
-
-                if (rowIndex != -1) {
-                    // Caso 1: Trovato nella griglia corrente -> Apri in modifica
-                    productToEditIndex = rowIndex
-                    productDataToPrefill = null // Assicurati che non ci siano dati da pre-compilare
+                val ticket = camera ?: return@let
+                if (!databaseViewModel.scanIsCurrent(ticket) || showManualEntryDialog) return@let
+                fun openGridMatch(): Boolean {
+                    val index = manualBarcodeIndex(excelData, code)
+                    if (index < 0) return false
+                    productToEditIndex = index
+                    productDataToPrefill = null
+                    scannedBarcodeForManualAdd = null
                     Toast.makeText(context, productAlreadyInListText, Toast.LENGTH_SHORT).show()
                     showManualEntryDialog = true
-                } else {
-                    // Caso 2: Non trovato nella griglia, cerca nel DB principale
-                    scope.launch {
-                        val productFromDb = databaseViewModel.findProductByBarcode(code)
-                        if (productFromDb != null) {
-                            // Trovato nel DB -> Apri in aggiunta con dati pre-compilati
+                    return true
+                }
+                if (excelData.firstOrNull()?.contains("barcode") != true || openGridMatch()) return@let
+                scope.launch {
+                    val lookup = databaseViewModel.lookupScannedBarcode(code, ticket)
+                    if (!databaseViewModel.scanIsCurrent(ticket) || showManualEntryDialog ||
+                        excelData.firstOrNull()?.contains("barcode") != true || openGridMatch()) return@launch
+                    when (lookup) {
+                        is ScannedBarcodeLookupResult.Resolved -> {
                             productToEditIndex = null
-                            productDataToPrefill = productFromDb
+                            scannedBarcodeForManualAdd = null
+                            productDataToPrefill = lookup.destination
                             Toast.makeText(context, productFoundInDbText, Toast.LENGTH_SHORT).show()
-                        } else {
-                            // Non trovato da nessuna parte -> Apri in aggiunta con solo il barcode
+                        }
+                        is ScannedBarcodeLookupResult.VerifyOnline -> {
+                            pendingScan = PendingScan(code, ticket, lookup.owner)
+                            return@launch
+                        }
+                        ScannedBarcodeLookupResult.AbsentOffline -> {
                             productToEditIndex = null
                             productDataToPrefill = null
                             scannedBarcodeForManualAdd = code
                         }
-                        showManualEntryDialog = true
+                        ScannedBarcodeLookupResult.StaleScope -> return@launch
+                        else -> {
+                            Toast.makeText(context, if (lookup == ScannedBarcodeLookupResult.Failed)
+                                scanFailure else scanNeedsVerification, Toast.LENGTH_LONG).show()
+                            return@launch
+                        }
                     }
+                    showManualEntryDialog = true
                 }
             } else {
                 val matches =
@@ -658,6 +694,7 @@ fun GeneratedScreen(
     }
 
     fun launchMainScanner() {
+        cameraTicket = if (isManualEntry) databaseViewModel.beginScan().cameraId else null
         scanLauncher.launch(
             ScanOptions().apply {
                 setDesiredBarcodeFormats(ALL_CODE_TYPES)
@@ -1034,6 +1071,7 @@ fun GeneratedScreen(
                                 setOrientationLocked(true)
                                 setCaptureActivity(PortraitCaptureActivity::class.java)
                             }
+                            cameraTicket = databaseViewModel.beginScan().cameraId
                             scanLauncher.launch(portraitScanOptions)
                         }
                     )
@@ -3659,11 +3697,7 @@ fun ManualEntryDialog(
         delay(350) // debounce
 
         // 1) DUPLICATO NELLA GRIGLIA (vero errore: blocca i bottoni)
-        val isDuplicateInGrid = viewModel.excelData.drop(1).any { row ->
-            val rowBarcode = if (barIdx != -1) row.getOrNull(barIdx) else null
-            val idxBeingChecked = viewModel.excelData.indexOf(row) - 1
-            rowBarcode == barcode && (rowIndexToEdit == null || rowIndexToEdit != idxBeingChecked)
-        }
+        val isDuplicateInGrid = manualBarcodeIndex(viewModel.excelData, barcode, rowIndexToEdit) >= 0
         if (isDuplicateInGrid) {
             barcodeError = productAlreadyInListText
             barcodeInfo = null
@@ -4121,4 +4155,14 @@ private fun MenuIconWithTick(
             )
         }
     }
+}
+
+/** L'indice restituito esclude la testata, anche se due righe hanno valori identici. */
+internal fun manualBarcodeIndex(rows: List<List<String>>, barcode: String, except: Int? = null): Int {
+    val column = rows.firstOrNull()?.indexOf("barcode") ?: return -1
+    if (column < 0) return -1
+    for (row in 1 until rows.size) {
+        if (row - 1 != except && rows[row].getOrNull(column) == barcode) return row - 1
+    }
+    return -1
 }

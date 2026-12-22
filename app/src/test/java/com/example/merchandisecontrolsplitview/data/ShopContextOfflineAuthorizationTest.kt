@@ -85,6 +85,26 @@ class ShopContextOfflineAuthorizationTest {
         assertFalse(changedOwner.state.value.localAccessAllowed)
     }
 
+    @Test fun deniedCatalogPageNeedsFreshDeviceAuthorizationAfterMembershipRefresh() = runTest {
+        val device = "catalog-test"
+        val remote = Remote { Result.success(listOf(shop)) }
+        fun session() = ShopContextRepository(remote, store(), currentOwnerUserId = { owner },
+            currentDeviceIdentifier = { device })
+        val first = session()
+        first.refresh(owner)
+        assertTrue(first.state.value.localAccessAllowed)
+        assertFalse(first.rejectCatalogAccess(owner, shop.shopId, "other"))
+        assertTrue(first.state.value.localAccessAllowed)
+        assertTrue(first.rejectCatalogAccess(owner, shop.shopId, device))
+        assertFalse(first.state.value.localAccessAllowed)
+        val reopened = session()
+        reopened.refresh(owner)
+        assertFalse(reopened.state.value.localAccessAllowed)
+        assertTrue(store().isDeviceDenied(owner, shop.shopId, device))
+        reopened.recordDeviceAuthorization(owner, shop.shopId, device, "active", true)
+        assertTrue(reopened.state.value.localAccessAllowed)
+    }
+
     @Test fun `143 confirmed device denial survives membership refresh and reopen until exact fresh active response`() = runTest {
         val device = "00000000-0000-4000-8000-000000001400"
         for (status in listOf("retired", "suspended", "revoked")) {

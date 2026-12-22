@@ -292,6 +292,18 @@ class ShopContextRepository(
         }
     }
 
+    // The catalog RPC checks both membership and device. A fresh shop list
+    // alone must not undo the refusal for the same installation.
+    internal fun rejectCatalogAccess(owner: String, shop: String, device: String): Boolean =
+        synchronized(refreshLock) {
+            val current = mutableState.value
+            if (currentOwnerUserId() != owner || current.ownerUserId != owner ||
+                current.activeShopId != shop || currentDeviceIdentifier() != device) return@synchronized false
+            selectedShopStore.setDeviceDenied(owner, shop, device, true)
+            invalidateLocalAuthorization(owner, shop)
+            !mutableState.value.localAccessAllowed && mutableState.value.ownerUserId == owner
+        }
+
     /** Only a successful, freshly scoped device-status RPC may change this durable denial. */
     fun recordDeviceAuthorization(ownerUserId: String, shopId: String?, deviceId: String,
         status: String, canWrite: Boolean) {

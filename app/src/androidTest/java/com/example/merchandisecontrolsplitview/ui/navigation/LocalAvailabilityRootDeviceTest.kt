@@ -87,6 +87,7 @@ class LocalAvailabilityRootDeviceTest {
             auto?.shutdown()
             runBlocking { job.cancelAndJoin() }
             compose.runOnUiThread { store.clear() }
+            isolatedRoot?.close()
             database?.close()
             if (!ownsT20Fixture) context.deleteDatabase(DB_NAME)
             MobileSyncInteractionTestHooks.observer = null
@@ -1232,6 +1233,69 @@ class LocalAvailabilityRootDeviceTest {
         }
     }
 
+    // The navigation tree and the ViewModels must observe the same identity,
+    // database and tracker. Never borrow the process-wide signed-out instance.
+    private data class TestRoot(
+        val app: MerchandiseControlApplication, val auth: SupabaseAuthManager,
+        val shops: ShopContextRepository, val images: ProductImageService, val appScope: CoroutineScope
+    ) {
+        fun close() {
+            auth.shutdown()
+            images.close()
+            runBlocking { appScope.coroutineContext[Job]?.cancelAndJoin() }
+        }
+    }
+
+    private var isolatedRoot: TestRoot? = null
+
+    private fun isolatedRoot(owned: Context, db: AppDatabase, tracker: CatalogSyncStateTracker,
+                             repository: DefaultInventoryRepository): TestRoot {
+        check(isolatedRoot == null)
+        val ownedApp = object : MerchandiseControlApplication() {
+            fun attach() = attachBaseContext(owned)
+        }.apply { attach() }
+        fun install(name: String, value: Any?) = MerchandiseControlApplication::class.java
+            .getDeclaredField(name).apply { isAccessible = true }.set(ownedApp, value)
+        val ownedScope: CoroutineScope = scopeSwitchField(ownedApp, "appScope")
+        val auth = SupabaseAuthManager(client = null, googleWebClientId = "", scope = ownedScope)
+        val images = ProductImageService(owned, db, ProductImageApiClient("", "", debugBuild = true),
+            accountIdProvider = { OWNER }, selectedShopProvider = ::shop,
+            accessTokenProvider = { null }, businessDataScopeAllowed = tracker::allowsBusinessDataScope,
+            businessDataScopeRuntimeGuard = tracker)
+        try {
+            val signedIn = AuthState.SignedIn(OWNER, "history-held@example.invalid")
+            scopeSwitchField<MutableStateFlow<AuthState>>(auth, "_state").value = signedIn
+            val selected = object : SelectedShopStore {
+                override fun getSelectedShopId(ownerUserId: String) = SHOP
+                override fun setSelectedShopId(ownerUserId: String, shopId: String) { check(shopId == SHOP) }
+                override fun clearSelectedShopId(ownerUserId: String) = Unit
+            }
+            val linked = object : LinkedShopRemoteDataSource {
+                override val isConfigured = true
+                override suspend fun fetchLinkedShops() = Result.success(listOf(LinkedShop(
+                    SHOP, "ROOT", "Isolated root test", "shop_owner", "active",
+                    membershipStatus = "active", shopStatus = "active", selectable = true, canWrite = true)))
+            }
+            val shops = ShopContextRepository(linked, selected, { OWNER }, { DEVICE })
+            runBlocking { shops.refresh(OWNER) }
+            assertTrue(shops.state.value.localAccessAllowed)
+            install("database\$delegate", lazyOf(db))
+            install("repository\$delegate", lazyOf(repository))
+            install("authManager\$delegate", lazyOf(auth))
+            install("shopContextRepository\$delegate", lazyOf(shops))
+            install("catalogSyncStateTracker\$delegate", lazyOf(tracker))
+            install("supabaseClient\$delegate", lazyOf(null))
+            install("productImageServiceDelegate", lazyOf(images))
+
+            return TestRoot(ownedApp, auth, shops, images, ownedScope).also { isolatedRoot = it }
+        } catch (failure: Throwable) {
+            auth.shutdown()
+            images.close()
+            runBlocking { ownedScope.coroutineContext[Job]?.cancelAndJoin() }
+            throw failure
+        }
+    }
+
     @Test fun actualEmptyFirstBootstrapShellIsNavigableBeforeRecoveryRelease() {
         clearEvidence("android-root-empty-held-options.png","android-root-empty-activated.png")
         context.deleteDatabase(DB_NAME)
@@ -1252,9 +1316,10 @@ class LocalAvailabilityRootDeviceTest {
         }
         val recovery=scope.async { coordinator(db,repository,held,tracker).recover(OWNER,shop(),ownerScope()) }
         runBlocking { withTimeout(10_000) { entered.await() } }
+        val app = isolatedRoot(context, db, tracker, repository).app
         lateinit var databaseVM:DatabaseViewModel;lateinit var excelVM:ExcelViewModel
         compose.runOnUiThread {
-            databaseVM=DatabaseViewModel(app,repository);store.put("database",databaseVM)
+            databaseVM=DatabaseViewModel(app,repository,storefrontEnabled = false);store.put("database",databaseVM)
             excelVM=ExcelViewModel(app,repository);store.put("excel",excelVM)
         }
         compose.setContent {
@@ -1267,7 +1332,12 @@ class LocalAvailabilityRootDeviceTest {
         }
         for(tab in listOf("history","databaseScreen","filePicker")) {
             compose.onNodeWithTag("root-tab-$tab").assertIsEnabled().performClick().assertIsSelected()
-            compose.onNodeWithTag("route-context-$tab").assertIsDisplayed()
+            if (tab == "filePicker") {
+                // Inventory has an independent draft surface even before qualification.
+                compose.onNodeWithText(context.getString(
+                    com.example.merchandisecontrolsplitview.R.string.add_products_manually))
+                    .assertIsDisplayed().assertIsNotEnabled()
+            } else compose.onNodeWithTag("route-context-$tab").assertIsDisplayed()
             compose.onNodeWithTag("root-business-placeholder").assertDoesNotExist()
             compose.onNodeWithTag("database-search").assertDoesNotExist()
         }
@@ -1463,43 +1533,9 @@ class LocalAvailabilityRootDeviceTest {
         assertEquals(wholeStoreQualified, heldState.localWritesAllowed)
         val tracker = CatalogSyncStateTracker(heldState)
         val repository = DefaultInventoryRepository(db, tracker)
-        val ownedApp = object : MerchandiseControlApplication() {
-            fun attach() = attachBaseContext(owned)
-        }.apply { attach() }
-        fun install(name: String, value: Any?) = MerchandiseControlApplication::class.java
-            .getDeclaredField(name).apply { isAccessible = true }.set(ownedApp, value)
-        val ownedScope: CoroutineScope = scopeSwitchField(ownedApp, "appScope")
-        val auth = SupabaseAuthManager(client = null, googleWebClientId = "", scope = ownedScope)
-        val images = ProductImageService(owned, db, ProductImageApiClient("", "", debugBuild = true),
-            accountIdProvider = { OWNER }, selectedShopProvider = ::shop,
-            accessTokenProvider = { null }, businessDataScopeAllowed = tracker::allowsBusinessDataScope,
-            businessDataScopeRuntimeGuard = tracker)
+        val (ownedApp, auth, shops) = isolatedRoot(owned, db, tracker, repository)
         var recovery: Deferred<ShopSyncRecoveryResult>? = null
         try {
-            val signedIn = AuthState.SignedIn(OWNER, "history-held@example.invalid")
-            scopeSwitchField<MutableStateFlow<AuthState>>(auth, "_state").value = signedIn
-            val selected = object : SelectedShopStore {
-                override fun getSelectedShopId(ownerUserId: String) = SHOP
-                override fun setSelectedShopId(ownerUserId: String, shopId: String) { check(shopId == SHOP) }
-                override fun clearSelectedShopId(ownerUserId: String) = Unit
-            }
-            val linked = object : LinkedShopRemoteDataSource {
-                override val isConfigured = true
-                override suspend fun fetchLinkedShops() = Result.success(listOf(LinkedShop(
-                    SHOP, "ROOT", "Isolated root test", "shop_owner", "active",
-                    membershipStatus = "active", shopStatus = "active", selectable = true, canWrite = true)))
-            }
-            val shops = ShopContextRepository(linked, selected, { OWNER }, { DEVICE })
-            runBlocking { shops.refresh(OWNER) }
-            assertTrue(shops.state.value.localAccessAllowed)
-            install("database\$delegate", lazyOf(db))
-            install("repository\$delegate", lazyOf(repository))
-            install("authManager\$delegate", lazyOf(auth))
-            install("shopContextRepository\$delegate", lazyOf(shops))
-            install("catalogSyncStateTracker\$delegate", lazyOf(tracker))
-            install("supabaseClient\$delegate", lazyOf(null))
-            install("productImageServiceDelegate", lazyOf(images))
-
             lateinit var dbVm: DatabaseViewModel
             lateinit var excelVm: ExcelViewModel
             compose.runOnUiThread {
@@ -1578,9 +1614,9 @@ class LocalAvailabilityRootDeviceTest {
             }
         } finally {
             compose.runOnUiThread { visible.value = false; store.clear() }
-            auth.shutdown()
-            images.close()
-            runBlocking { recovery?.cancelAndJoin(); ownedScope.coroutineContext[Job]?.cancelAndJoin() }
+            runBlocking { recovery?.cancelAndJoin() }
+            isolatedRoot?.close()
+            isolatedRoot = null
         }
     }
 
@@ -1686,10 +1722,11 @@ class LocalAvailabilityRootDeviceTest {
             selectedShopProvider=::shop,syncStateTracker=tracker,debounceMs=100)
         repository.onProductCatalogChanged = auto!!::onLocalProductChanged
         repository.onCatalogChanged = auto!!::onLocalCatalogChanged
+        val app = isolatedRoot(context, db, tracker, repository).app
         lateinit var databaseVM: DatabaseViewModel
         lateinit var excelVM: ExcelViewModel
         compose.runOnUiThread {
-            databaseVM=DatabaseViewModel(app,repository);store.put("database",databaseVM)
+            databaseVM=DatabaseViewModel(app,repository,storefrontEnabled = false);store.put("database",databaseVM)
             excelVM=ExcelViewModel(app,repository);store.put("excel",excelVM)
         }
         compose.setContent {

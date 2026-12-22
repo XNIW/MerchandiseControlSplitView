@@ -171,6 +171,9 @@ private fun observeOrdinaryShopSyncHttpFailure(function: String,
     } catch (_: Throwable) { /* No logger/codec failure may replace the original HTTP exception. */ }
 }
 
+internal fun catalogPreviewInvoker(client: SupabaseClient): ShopSyncRpcInvoker =
+    SupabaseShopSyncRpcInvoker(client)
+
 @OptIn(SupabaseInternal::class)
 private class SupabaseShopSyncRpcInvoker(
     private val client: SupabaseClient,

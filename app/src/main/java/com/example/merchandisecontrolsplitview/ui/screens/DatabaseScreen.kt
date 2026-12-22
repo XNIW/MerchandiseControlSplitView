@@ -18,12 +18,14 @@ import androidx.compose.material3.SnackbarResult
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.blur
@@ -102,15 +104,11 @@ fun DatabaseScreen(
     val uiState by viewModel.uiState.collectAsState()
     val lastProductSaveCloudConfirmed by viewModel.lastProductSaveCloudConfirmed.collectAsState()
     val exportUiState by viewModel.exportUiState.collectAsState()
-    val filter by viewModel.filter.collectAsState()
-    val appliedProductFilter by viewModel.appliedProductFilter.collectAsState()
+    val filter = viewModel.visibleFilter(viewModel.catalogInput.collectAsState().value)
+    val appliedProductFilter = viewModel.visibleFilter(viewModel.appliedInput.collectAsState().value)
     val selectedHubTab by viewModel.selectedHubTab.collectAsState()
-    val supplierCatalogSection by viewModel.supplierCatalogSection.collectAsState()
-    val categoryCatalogSection by viewModel.categoryCatalogSection.collectAsState()
     val supplierCatalogQuery by viewModel.supplierCatalogQuery.collectAsState()
     val categoryCatalogQuery by viewModel.categoryCatalogQuery.collectAsState()
-    val supplierOptions by viewModel.suppliers.collectAsState()
-    val categoryOptions by viewModel.categories.collectAsState()
     val productDetailsOverrides by viewModel.productDetailsOverrides.collectAsState()
     val productImageStates by viewModel.productImageStates.collectAsState()
     val storefrontSummaries by viewModel.storefrontSummaries.collectAsState()
@@ -121,15 +119,45 @@ fun DatabaseScreen(
     val productEditorSessionId by viewModel.productEditorSessionId.collectAsState()
     val persistedConflictReview by viewModel.persistedCatalogConflictReview.collectAsState()
     val products = viewModel.pager.collectAsLazyPagingItems()
-    val visibleStorefrontProducts = products.itemSnapshotList.items.map { details ->
-        (productDetailsOverrides[details.product.id] ?: details).productWithCurrentPrices()
-    }
-    LaunchedEffect(
-        visibleStorefrontProducts.map { Triple(it.id, it.productName, it.retailPrice) }
-    ) {
-        viewModel.loadStorefrontSummaries(visibleStorefrontProducts)
-    }
     val productListState = key(appliedProductFilter.orEmpty()) { rememberLazyListState() }
+    // A replacement PagingData can temporarily contain fewer rows than the
+    // viewport. Keep only the stable identity and pixel offset behind the
+    // modal editor. Do not retain product data or override user scrolling.
+    LaunchedEffect(productListState, storefrontFilter, productEditorSessionId, productEditorTarget?.id) {
+        if (productEditorTarget == null) return@LaunchedEffect
+        val initial = productListState.firstVisibleItemIndex
+        val anchor = products.itemSnapshotList.getOrNull(initial)?.product?.id ?: return@LaunchedEffect
+        val offset = productListState.firstVisibleItemScrollOffset
+        snapshotFlow { products.itemSnapshotList }.collect { snapshot ->
+            val index = snapshot.items.indexOfFirst { it.product.id == anchor }
+            if (index >= 0) {
+                val position = index + snapshot.placeholdersBefore
+                if (position != productListState.firstVisibleItemIndex ||
+                    offset != productListState.firstVisibleItemScrollOffset) {
+                    productListState.scrollToItem(position, offset)
+                }
+            }
+        }
+    }
+    if (selectedHubTab == DatabaseHubTab.PRODUCTS) {
+        val nearby by remember(productListState, products) {
+            derivedStateOf {
+                val rows = products.itemSnapshotList.items
+                val visible = productListState.layoutInfo.visibleItemsInfo.mapNotNull { it.key as? Long }.toSet()
+                val start = rows.indexOfFirst { it.product.id in visible }.coerceAtLeast(0)
+                val end = rows.indexOfLast { it.product.id in visible }.coerceAtLeast(start)
+                // Gruppi di dieci evitano di sostituire la richiesta a ogni riga.
+                rows.subList(((start / 10 - 1) * 10).coerceAtLeast(0), minOf(rows.size, (end / 10 + 2) * 10))
+                    .toList()
+            }
+        }
+        val visibleStorefrontProducts = nearby.map { details ->
+            (productDetailsOverrides[details.product.id] ?: details).productWithCurrentPrices()
+        }
+        LaunchedEffect(visibleStorefrontProducts.map { Triple(it.id, it.productName, it.retailPrice) }) {
+            viewModel.loadStorefrontSummaries(visibleStorefrontProducts)
+        }
+    }
     val supplierListState = key(supplierCatalogQuery) { rememberLazyListState() }
     val categoryListState = key(categoryCatalogQuery) { rememberLazyListState() }
     val context = LocalContext.current
@@ -153,12 +181,24 @@ fun DatabaseScreen(
     var catalogReplacementTarget by remember { mutableStateOf<CatalogDialogTarget?>(null) }
     var catalogClearAssignmentsTarget by remember { mutableStateOf<CatalogDialogTarget?>(null) }
 
+    val supplierOptions = if (productEditorTarget != null || catalogReplacementTarget?.kind == CatalogEntityKind.SUPPLIER)
+        viewModel.suppliers.collectAsState().value else emptyList()
+    val categoryOptions = if (productEditorTarget != null || catalogReplacementTarget?.kind == CatalogEntityKind.CATEGORY)
+        viewModel.categories.collectAsState().value else emptyList()
+
     fun openNewProductEditor(barcode: String = "") {
         viewModel.openProductEditor(Product(
             id = 0L,
             barcode = barcode,
             productName = ""
         ))
+    }
+
+    fun openScannedProduct(code: String, product: Product?) {
+        when (val target = scannedBarcodeDestination(code, product)) {
+            is ScannedBarcodeDestination.NewProduct -> openNewProductEditor(target.barcode)
+            is ScannedBarcodeDestination.ExistingProduct -> viewModel.openProductEditor(target.product)
+        }
     }
 
     fun openCatalogCreate(kind: CatalogEntityKind, initialName: String = "") {
@@ -199,30 +239,56 @@ fun DatabaseScreen(
     )
 
     val scannerLookupFailedMessage = stringResource(R.string.scanner_product_lookup_failed)
-    val scanLauncher = rememberLauncherForActivityResult(ScanContract()) { result ->
-        result?.contents?.let { code ->
-            val expectedScopeEpoch = viewModel.currentProductImageScopeEpoch()
+    val verificationRequired = stringResource(R.string.catalog_verification_required)
+    val offlineMiss = stringResource(R.string.catalog_missing_offline)
+    val addProduct = stringResource(R.string.add_product)
+    var pendingScan by remember(viewModel) { mutableStateOf<PendingScan?>(null) }
+    pendingScan?.let { pending ->
+        CatalogScanDialog(pending, viewModel, { pendingScan = null }) { code ->
             scope.launch {
-                when (val lookup = viewModel.lookupScannedBarcode(code, expectedScopeEpoch)) {
-                    is ScannedBarcodeLookupResult.Resolved -> {
-                        when (val destination = scannedBarcodeDestination(code, lookup.destination)) {
-                            is ScannedBarcodeDestination.ExistingProduct -> {
-                                viewModel.openProductEditor(destination.product)
-                            }
-                            is ScannedBarcodeDestination.NewProduct -> {
-                                openNewProductEditor(destination.barcode)
-                            }
+                // Il catalogo potrebbe essersi aggiornato mentre il server rispondeva.
+                when (val fresh = viewModel.lookupScannedBarcode(code, pending.ticket)) {
+                    is ScannedBarcodeLookupResult.Resolved -> openScannedProduct(code, fresh.destination)
+                    is ScannedBarcodeLookupResult.VerifyOnline ->
+                        if (fresh.owner == pending.owner && viewModel.canCreateAfterRemoteMiss(pending.ticket))
+                            openScannedProduct(code, null)
+                    else -> Unit
+                }
+            }
+        }
+    }
+    var cameraTicket by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf<String?>(null) }
+    val scanLauncher = rememberLauncherForActivityResult(ScanContract()) { result ->
+        val ticket = viewModel.consumeCamera(cameraTicket)
+        cameraTicket = null
+        val code = result?.contents ?: return@rememberLauncherForActivityResult
+        if (ticket == null || !viewModel.scanIsCurrent(ticket)) return@rememberLauncherForActivityResult
+        scope.launch {
+            when (val lookup = viewModel.lookupScannedBarcode(code, ticket)) {
+                is ScannedBarcodeLookupResult.Resolved -> openScannedProduct(code, lookup.destination)
+                ScannedBarcodeLookupResult.AbsentOffline -> {
+                    val choice = snackbarHostState.showSnackbar(offlineMiss, actionLabel = addProduct,
+                        withDismissAction = true, duration = SnackbarDuration.Long)
+                    if (choice == SnackbarResult.ActionPerformed && viewModel.canCreateAfterOfflineMiss(ticket)) {
+                        when (val confirmed = viewModel.lookupScannedBarcode(code, ticket)) {
+                            is ScannedBarcodeLookupResult.Resolved -> openScannedProduct(code, confirmed.destination)
+                            ScannedBarcodeLookupResult.AbsentOffline -> openScannedProduct(code, null)
+                            ScannedBarcodeLookupResult.StaleScope -> Unit
+                            else -> snackbarHostState.showSnackbar(verificationRequired)
                         }
                     }
-                    ScannedBarcodeLookupResult.Failed -> {
-                        snackbarHostState.showSnackbar(
-                            message = scannerLookupFailedMessage,
-                            withDismissAction = true,
-                            duration = SnackbarDuration.Short
-                        )
-                    }
-                    ScannedBarcodeLookupResult.StaleScope -> Unit
                 }
+                is ScannedBarcodeLookupResult.VerifyOnline -> {
+                    viewModel.resumeCatalog(code, null, exact = true)
+                    pendingScan = PendingScan(code, ticket, lookup.owner)
+                }
+                ScannedBarcodeLookupResult.VerificationRequired -> {
+                    viewModel.resumeCatalog(code, null, exact = true)
+                    snackbarHostState.showSnackbar(verificationRequired)
+                }
+                ScannedBarcodeLookupResult.Failed -> snackbarHostState.showSnackbar(
+                    message = scannerLookupFailedMessage, withDismissAction = true, duration = SnackbarDuration.Short)
+                ScannedBarcodeLookupResult.StaleScope -> Unit
             }
         }
     }
@@ -417,7 +483,7 @@ fun DatabaseScreen(
                     DatabaseHubTab.SUPPLIERS -> {
                         DatabaseCatalogListSection(
                             kind = CatalogEntityKind.SUPPLIER,
-                            sectionState = supplierCatalogSection,
+                            sectionState = viewModel.supplierCatalogSection.collectAsState().value,
                             listState = supplierListState,
                             onItemClick = {
                                 catalogActionTarget = CatalogDialogTarget(
@@ -436,7 +502,7 @@ fun DatabaseScreen(
                     DatabaseHubTab.CATEGORIES -> {
                         DatabaseCatalogListSection(
                             kind = CatalogEntityKind.CATEGORY,
-                            sectionState = categoryCatalogSection,
+                            sectionState = viewModel.categoryCatalogSection.collectAsState().value,
                             listState = categoryListState,
                             onItemClick = {
                                 catalogActionTarget = CatalogDialogTarget(
@@ -465,6 +531,7 @@ fun DatabaseScreen(
                         setBeepEnabled(true)
                         setPrompt(scanPromptText)
                     }
+                    cameraTicket = viewModel.beginScan().cameraId
                     scanLauncher.launch(options)
                 },
                 onAddProduct = { openNewProductEditor() },

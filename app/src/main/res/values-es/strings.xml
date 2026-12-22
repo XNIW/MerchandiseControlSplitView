@@ -901,4 +901,14 @@
     <string name="local_store_open_details">Fase: apertura de la base de datos local\nMotivo: %1$s\nVersión de la app: %2$s</string>
     <string name="local_store_open_failed_reason">No se pudo acceder a la base de datos</string>
     <string name="local_store_open_unknown_reason">Base de datos local no disponible</string>
+    <string name="catalog_verification_required">Es necesario verificar en línea. El código no está en la copia local.</string>
+    <string name="catalog_missing_offline">Código ausente en la copia sin conexión. El producto quedará pendiente de sincronización.</string>
+    <string name="catalog_partial">Catálogo parcial · Solo lectura</string>
+    <string name="catalog_unavailable">Conéctate para actualizar el catálogo</string>
+    <string name="catalog_denied">Acceso no disponible. Revisa tu cuenta y permisos.</string>
+    <string name="catalog_verifying">Verificando en línea</string>
+    <string name="catalog_no_match">Sin productos coincidentes</string>
+    <string name="catalog_received">Actualizado a las %1$s</string>
+    <string name="catalog_search">Buscar en el catálogo</string>
+    <string name="catalog_stock">Existencias</string>
 </resources>

@@ -78,6 +78,8 @@ internal class LocalBusinessReadGate private constructor(
 
     internal constructor(states: StateFlow<LocalBusinessReadSnapshot>) : this(states.map { Unit }, { states.value })
     fun snapshot(): LocalBusinessReadSnapshot = readSnapshot()
+    fun presentationKeys(): Flow<LocalBusinessPresentationKey?> =
+        changes.onStart { emit(Unit) }.map { readSnapshot().key }.distinctUntilChanged()
     private fun readIdentity(snapshot: LocalBusinessReadSnapshot) =
         Triple(snapshot.key, snapshot.stamp, snapshot.allowed)
 

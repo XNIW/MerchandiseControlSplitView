@@ -179,6 +179,9 @@ interface ProductDao {
     @Query("SELECT id FROM products WHERE categoryId = :categoryId")
     suspend fun getIdsForCategory(categoryId: Long): List<Long>
 
+    @Query("SELECT EXISTS(SELECT 1 FROM products LIMIT 1)")
+    suspend fun hasCatalogRows(): Boolean
+
     @Query("SELECT COUNT(*) FROM products")
     suspend fun count(): Int
 
@@ -297,18 +300,41 @@ ORDER BY p.id ASC
         productIds: List<Long>
     ): PagingSource<Int, ProductWithDetails>
 
-    @Transaction
     @Query(CURRENT_PRODUCT_DETAILS +
-        " WHERE (:applyProductIds = 0 OR p.id IN (:productIds)) AND " + PRODUCT_SEARCH_FILTER +
-        " ORDER BY p.id ASC")
+        " WHERE (:applyProductIds = 0 OR p.id IN (:productIds)) ORDER BY p.barcode, p.id")
     fun getCurrentDetailsPaged(
-        filter: String?,
-        applyProductIds: Boolean,
-        productIds: List<Long>
+        applyProductIds: Boolean, productIds: List<Long>
     ): PagingSource<Int, ProductWithDetails>
 
-    @Query(CURRENT_PRODUCT_DETAILS + " WHERE " + PRODUCT_SEARCH_FILTER + " ORDER BY p.id ASC LIMIT :limit OFFSET :offset")
-    suspend fun getCurrentDetailsPage(filter: String?, limit: Int, offset: Long): List<ProductWithDetails>
+    @Query(CURRENT_PRODUCT_DETAILS + " WHERE p.barcode = :barcode")
+    fun exactCatalogPage(barcode: String): PagingSource<Int, ProductWithDetails>
+
+    @Query("SELECT count(*) FROM products WHERE barcode < :anchor")
+    suspend fun catalogPosition(anchor: String): Int
+
+    // A numeric fragment is a necessary condition, never a sufficient one.
+    // instr has no wildcard semantics. The complete comparison is shared with recovery.
+    @Query(CURRENT_PRODUCT_DETAILS + """
+        WHERE (:digits IS NULL OR instr(p.barcode, :digits) > 0 OR instr(p.itemNumber, :digits) > 0
+            OR instr(p.productName, :digits) > 0 OR instr(p.secondProductName, :digits) > 0
+            OR instr(s.name, :digits) > 0 OR instr(c.name, :digits) > 0)
+          AND (:probe IS NULL OR p.barcode GLOB :probe OR p.itemNumber GLOB :probe
+            OR p.productName GLOB :probe OR p.secondProductName GLOB :probe
+            OR s.name GLOB :probe OR c.name GLOB :probe)
+          AND p.barcode >= COALESCE(:after, '')
+          AND (:after IS NULL OR p.barcode != :after)
+        ORDER BY p.barcode, p.id LIMIT :limit
+    """)
+    suspend fun catalogBlock(digits: String?, probe: String?, after: String?, limit: Int): List<ProductWithDetails>
+
+    @Query(CURRENT_PRODUCT_DETAILS + " ORDER BY p.barcode, p.id LIMIT :limit OFFSET :offset")
+    suspend fun unfilteredCatalogPage(limit: Int, offset: Long): List<ProductWithDetails>
+
+    suspend fun getCurrentDetailsPage(filter: String?, limit: Int, offset: Long): List<ProductWithDetails> {
+        val query = filter?.trim().orEmpty()
+        if (query.isEmpty()) return unfilteredCatalogPage(limit, offset)
+        return matchingCatalogRows(query, null, null, offset, limit)
+    }
 
     @Transaction
     suspend fun applyImport(newProducts: List<Product>, updatedProducts: List<Product>) {

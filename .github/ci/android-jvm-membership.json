@@ -954,6 +954,30 @@
           "name": "pendingOfflineCatalogSaveResumesOnceWhenContextRecoveryOwnsReconnect"
         },
         {
+          "classname": "com.example.merchandisecontrolsplitview.data.CatalogDiskTest",
+          "name": "diskPagesSearchAndScan"
+        },
+        {
+          "classname": "com.example.merchandisecontrolsplitview.data.CatalogDiskTest",
+          "name": "firstBindingAndMissingBaselineNeverProveAbsence"
+        },
+        {
+          "classname": "com.example.merchandisecontrolsplitview.data.CatalogPreviewRepositoryTest",
+          "name": "changingGenerationOrEditorRejectsLatePageEvenOnReturnToA"
+        },
+        {
+          "classname": "com.example.merchandisecontrolsplitview.data.CatalogPreviewRepositoryTest",
+          "name": "firstDownloadSeparatesReadFromWriteAndRejectsLateDeviceStatus"
+        },
+        {
+          "classname": "com.example.merchandisecontrolsplitview.data.CatalogPreviewRepositoryTest",
+          "name": "keysetAndExactAreSeparateAndCrossScopeRowsFailClosed"
+        },
+        {
+          "classname": "com.example.merchandisecontrolsplitview.data.CatalogPreviewRepositoryTest",
+          "name": "noRetryAfterDenialAndNoEmptyPageOnTimeout"
+        },
+        {
           "classname": "com.example.merchandisecontrolsplitview.data.CheckedAuthSettingsTest",
           "name": "canceled logout verifies canonical commit before a disk only SDK restart"
         },
@@ -3122,6 +3146,10 @@
           "name": "143 transient linked shops failure preserves last authorized local scope"
         },
         {
+          "classname": "com.example.merchandisecontrolsplitview.data.ShopContextOfflineAuthorizationTest",
+          "name": "deniedCatalogPageNeedsFreshDeviceAuthorizationAfterMembershipRefresh"
+        },
+        {
           "classname": "com.example.merchandisecontrolsplitview.data.ShopContextTest",
           "name": "diagnosticEpochDetectsAcceptedRawShopAbaAndSameShopReselection"
         },
@@ -4468,6 +4496,10 @@
         {
           "classname": "com.example.merchandisecontrolsplitview.data.StorefrontProductPagingProjectionTest",
           "name": "cloud confirmation reattaches after same scope cutover and rejects another owner"
+        },
+        {
+          "classname": "com.example.merchandisecontrolsplitview.data.StorefrontProductPagingProjectionTest",
+          "name": "localCatalogHasLiteralUnicodeSearchAndBarcodeOrder"
         },
         {
           "classname": "com.example.merchandisecontrolsplitview.data.StorefrontProductPagingProjectionTest",
@@ -6019,6 +6051,10 @@
         },
         {
           "classname": "com.example.merchandisecontrolsplitview.ui.screens.CrossPlatformReliabilityPresentationTest",
+          "name": "manualGridExcludesOnlyTheEditedPosition"
+        },
+        {
+          "classname": "com.example.merchandisecontrolsplitview.ui.screens.CrossPlatformReliabilityPresentationTest",
           "name": "paging recovery returns from error to content or empty success"
         },
         {
@@ -7027,6 +7063,10 @@
         },
         {
           "classname": "com.example.merchandisecontrolsplitview.viewmodel.DatabaseViewModelTest",
+          "name": "catalogInputIsRestrictedToTheSamePresentation"
+        },
+        {
+          "classname": "com.example.merchandisecontrolsplitview.viewmodel.DatabaseViewModelTest",
           "name": "changed persisted revision requires a new decision and preserves the active editor base"
         },
         {
@@ -7184,6 +7224,14 @@
         {
           "classname": "com.example.merchandisecontrolsplitview.viewmodel.DatabaseViewModelTest",
           "name": "new view model recovers durable staged image and uploads exactly once"
+        },
+        {
+          "classname": "com.example.merchandisecontrolsplitview.viewmodel.DatabaseViewModelTest",
+          "name": "newerScanAndOpeningAnEditorSupersedePendingScans"
+        },
+        {
+          "classname": "com.example.merchandisecontrolsplitview.viewmodel.DatabaseViewModelTest",
+          "name": "onlineMissChecksRemoteScopeWithoutHoldingLocalRead"
         },
         {
           "classname": "com.example.merchandisecontrolsplitview.viewmodel.DatabaseViewModelTest",
@@ -7718,8 +7766,8 @@
           "name": "visible summaries continue beyond one hundred without duplicate reload"
         }
       ],
-      "total": 1860,
-      "class_count": 113,
+      "total": 1872,
+      "class_count": 115,
       "allowed_skips": [
         {
           "classname": "com.example.merchandisecontrolsplitview.data.DefaultInventoryRepositoryTest",

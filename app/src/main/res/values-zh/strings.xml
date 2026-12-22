@@ -880,4 +880,14 @@
     <string name="local_store_open_details">阶段：打开本地数据库\n原因：%1$s\n应用版本：%2$s</string>
     <string name="local_store_open_failed_reason">数据库访问失败</string>
     <string name="local_store_open_unknown_reason">本地数据库不可用</string>
+    <string name="catalog_verification_required">需要在线核实。本地副本中未找到此条码。</string>
+    <string name="catalog_missing_offline">离线副本中没有此条码。新商品将等待同步。</string>
+    <string name="catalog_partial">部分目录 · 只读</string>
+    <string name="catalog_unavailable">请连接网络以更新目录</string>
+    <string name="catalog_denied">无权访问。请检查账户和权限。</string>
+    <string name="catalog_verifying">正在在线验证</string>
+    <string name="catalog_no_match">未找到匹配的商品</string>
+    <string name="catalog_received">更新时间 %1$s</string>
+    <string name="catalog_search">搜索目录</string>
+    <string name="catalog_stock">库存</string>
 </resources>

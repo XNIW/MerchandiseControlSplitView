@@ -907,4 +907,14 @@
     <string name="local_store_open_details">Fase: apertura del database locale\nMotivo: %1$s\nVersione app: %2$s</string>
     <string name="local_store_open_failed_reason">Accesso al database non riuscito</string>
     <string name="local_store_open_unknown_reason">Database locale non disponibile</string>
+    <string name="catalog_verification_required">Verifica online necessaria. Il codice non è stato trovato nella copia locale.</string>
+    <string name="catalog_missing_offline">Codice assente dalla copia offline. Il nuovo prodotto sarà da sincronizzare.</string>
+    <string name="catalog_partial">Catalogo parziale · Sola lettura</string>
+    <string name="catalog_unavailable">Connessione necessaria per aggiornare il catalogo</string>
+    <string name="catalog_denied">Accesso non disponibile. Verifica account e permessi.</string>
+    <string name="catalog_verifying">Verifica online in corso</string>
+    <string name="catalog_no_match">Nessun prodotto corrispondente</string>
+    <string name="catalog_received">Aggiornato alle %1$s</string>
+    <string name="catalog_search">Cerca nel catalogo</string>
+    <string name="catalog_stock">Giacenza</string>
 </resources>

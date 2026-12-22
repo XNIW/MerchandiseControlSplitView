@@ -571,7 +571,8 @@ internal class CanonicalCatalogInboundRequired(val outbound: CatalogSyncSummary?
     IllegalStateException("canonical_catalog_inbound_required")
 
 internal const val QUALIFIED_CATALOG_PAGE_SIZE = 20
-internal data class QualifiedCatalogRequest(val filter: String?, val page: Int)
+internal data class QualifiedCatalogRequest(val filter: String?, val page: Int, val pending: Boolean = false,
+                                            val exact: Boolean = false)
 internal data class QualifiedCatalogPage(
     val request: QualifiedCatalogRequest, val products: List<ProductWithDetails>, val hasMore: Boolean
 )
@@ -1363,13 +1364,53 @@ class DefaultInventoryRepository(
         productIds = productIds?.toList()?.ifEmpty { listOf(Long.MIN_VALUE) }
             ?: listOf(Long.MIN_VALUE)
     )
-    internal fun getCurrentDetailsPaged(filter: String?, productIds: Set<Long>?) =
-        productDao.getCurrentDetailsPaged(
-            filter = filter,
-            applyProductIds = productIds != null,
-            productIds = productIds?.toList()?.ifEmpty { listOf(Long.MIN_VALUE) }
-                ?: listOf(Long.MIN_VALUE)
-        )
+    // A structurally usable binding can predate the first download. Only a
+    // qualified baseline can prove that a missing product was absent offline.
+    internal suspend fun catalogCopy(scope: Task126OwnerStoreScope): CatalogCopy = db.withTransaction {
+        val binding = businessDataScopeBindingDao.get()?.toOwnerStoreScope()
+        if (binding == null || Task126OwnerStoreGate.validate(binding, scope) != Task126OwnerStoreGateDecision.Allowed)
+            return@withTransaction CatalogCopy.UNAVAILABLE
+        val baseline = syncRecoveryBaselineDao.get()
+        when {
+            baseline == null -> if (productDao.hasCatalogRows()) CatalogCopy.LEGACY else CatalogCopy.INITIAL
+            baseline.ownerHash == scope.ownerHash && baseline.storeScope == scope.storeId &&
+                baseline.deviceId == syncEventDeviceStateDao.get()?.deviceId &&
+                baseline.shopId.equals(shopIdFromStoreScope(scope.storeId), ignoreCase = true) -> CatalogCopy.COMPLETE
+            else -> CatalogCopy.UNAVAILABLE
+        }
+    }
+
+    internal fun observeCatalogCopy(scope: Task126OwnerStoreScope): Flow<CatalogCopy> =
+        db.invalidationTracker.createFlow("sync_recovery_baseline", "business_data_scope_binding",
+            "sync_event_device_state", "products", emitInitialState = true)
+            .map { catalogCopy(scope) }.distinctUntilChanged()
+
+    internal fun exactCatalogPage(barcode: String) = productDao.exactCatalogPage(barcode)
+
+    internal suspend fun catalogPosition(filter: String?, barcode: String): Int {
+        val term = filter?.trim().orEmpty()
+        if (term.isEmpty()) return productDao.catalogPosition(barcode)
+        var after: String? = null
+        var position = 0
+        while (true) {
+            val rows = productDao.matchingCatalogRows(term, null, after, 0, 128)
+            val index = rows.indexOfFirst { it.product.barcode == barcode }
+            if (index >= 0) return position + index
+            if (rows.size < 128) return 0
+            after = rows.last().product.barcode
+            position += rows.size
+        }
+    }
+
+    internal fun getCurrentDetailsPaged(
+        filter: String?, productIds: Set<Long>?
+    ): PagingSource<Int, ProductWithDetails> {
+        val query = filter?.trim().orEmpty()
+        if (query.isNotEmpty() || productIds != null) {
+            return CatalogSearchSource(db, query, productIds?.toSet())
+        }
+        return productDao.getCurrentDetailsPaged(false, listOf(Long.MIN_VALUE))
+    }
 
     internal suspend fun getCurrentProductDetails(productId: Long): ProductWithDetails? =
         withContext(Dispatchers.IO) { productDao.getCurrentDetailsByIds(listOf(productId)).singleOrNull() }
@@ -2155,7 +2196,11 @@ class DefaultInventoryRepository(
         scope: Task126OwnerStoreScope, request: QualifiedCatalogRequest
     ): QualifiedCatalogPage? = readQualifiedDomain(scope, ScopedReadDomain.CATALOG) {
         require(request.page >= 0)
-        val rows = productDao.getCurrentDetailsPage(request.filter, QUALIFIED_CATALOG_PAGE_SIZE + 1,
+        if (request.pending) return@readQualifiedDomain QualifiedCatalogPage(request, emptyList(), false)
+        val rows = if (request.exact) {
+            val product = request.filter?.let { productDao.findByBarcode(it) }
+            if (product == null) emptyList() else productDao.getCurrentDetailsByIds(listOf(product.id))
+        } else productDao.getCurrentDetailsPage(request.filter, QUALIFIED_CATALOG_PAGE_SIZE + 1,
             request.page.toLong() * QUALIFIED_CATALOG_PAGE_SIZE)
         val currentRows = rows.take(QUALIFIED_CATALOG_PAGE_SIZE).map { row ->
             row.copy(product = row.product.copy(oldPurchasePrice = null, oldRetailPrice = null))
