@@ -3,6 +3,7 @@ package com.example.merchandisecontrolsplitview.data
 import android.database.sqlite.SQLiteConstraintException
 import android.util.Log
 import androidx.paging.PagingSource
+import androidx.room.useReaderConnection
 import androidx.room.withTransaction
 import com.example.merchandisecontrolsplitview.BuildConfig
 import com.example.merchandisecontrolsplitview.util.parseUserPriceInput
@@ -2197,7 +2198,7 @@ class DefaultInventoryRepository(
     internal suspend fun readQualifiedCatalog(
         scope: Task126OwnerStoreScope, request: QualifiedCatalogRequest,
         window: QualifiedCatalogWindow = QualifiedCatalogWindow()
-    ): QualifiedCatalogPage? = readQualifiedDomain(scope, ScopedReadDomain.CATALOG) {
+    ): QualifiedCatalogPage? = readQualifiedDomain(scope, ScopedReadDomain.CATALOG, window) {
         require(request.page >= 0)
         val query = request.filter?.trim().orEmpty()
         if (request.pending || request.exact || query.isEmpty()) window.clear()
@@ -2213,20 +2214,28 @@ class DefaultInventoryRepository(
             row.copy(product = row.product.copy(oldPurchasePrice = null, oldRetailPrice = null))
         }
         QualifiedCatalogPage(request, currentRows, rows.size > QUALIFIED_CATALOG_PAGE_SIZE)
-    }.also { if (it == null) window.clear() }
+    }.also { if (it == null) window.invalidate() }
 
     private enum class ScopedReadDomain { CATALOG, HISTORY }
 
     /** Null leaves the route unavailable. Returned values were read in the proving Room transaction. */
     private suspend fun <T> readQualifiedDomain(
-        scope: Task126OwnerStoreScope, domain: ScopedReadDomain, read: suspend () -> T
+        scope: Task126OwnerStoreScope, domain: ScopedReadDomain,
+        catalog: QualifiedCatalogWindow? = null, read: suspend () -> T
     ): T? {
         val tracker = businessDataScopeRuntimeGuard as? CatalogSyncStateTracker ?: return null
         return try {
             tracker.withDomainQualificationReadFlight(scope) {
+                // A caller can inherit an uncommitted Room transaction across
+                // dispatchers. Do not publish a page, proof or continuation
+                // from a view of the store that could still roll back.
+                if (catalog != null && (db.inTransaction() || db.useReaderConnection { it.inTransaction() })) {
+                    return@withDomainQualificationReadFlight null
+                }
                 withContext(Dispatchers.IO) {
                     db.withTransaction {
-                        val binding = businessDataScopeBindingDao.get()?.toOwnerStoreScope() ?: return@withTransaction null
+                        val row = businessDataScopeBindingDao.get() ?: return@withTransaction null
+                        val binding = row.toOwnerStoreScope()
                         if (Task126OwnerStoreGate.validate(binding, scope) != Task126OwnerStoreGateDecision.Allowed) {
                             return@withTransaction null
                         }
@@ -2236,7 +2245,8 @@ class DefaultInventoryRepository(
                             journal.authorizationMode != SyncRecoveryAuthorizationModes.SAME_SCOPE)) {
                             return@withTransaction null
                         }
-                        if (!hasStructurallyUsableLocalSnapshot(binding, domain)) return@withTransaction null
+                        if (!hasStructurallyUsableLocalSnapshot(binding, domain, catalog = catalog,
+                                catalogBinding = row)) return@withTransaction null
                         read()
                     }
                 }
@@ -4098,6 +4108,8 @@ class DefaultInventoryRepository(
         scope: Task126OwnerStoreScope,
         domain: ScopedReadDomain? = null,
         ordinaryBinding: BusinessDataScopeBinding? = null,
+        catalog: QualifiedCatalogWindow? = null,
+        catalogBinding: BusinessDataScopeBinding? = null,
         onQualificationReused: () -> Unit = {}
     ): Boolean {
         val trace = coroutineContext[LocalStartupTrace]
@@ -4152,7 +4164,9 @@ class DefaultInventoryRepository(
             if (!checkLocalSnapshotStructure(domain, trace)) return false
             when (domain) {
                 ScopedReadDomain.HISTORY -> validateShopSyncCommittedHistoryProof(db, baseline.generationId, checkpoint)
-                ScopedReadDomain.CATALOG -> validateShopSyncCommittedCatalogProof(db, baseline.generationId, checkpoint)
+                ScopedReadDomain.CATALOG -> if (catalog != null && catalogBinding != null) {
+                    catalog.validateBody(db, catalogBinding, baseline, checkpoint)
+                } else validateShopSyncCommittedCatalogProof(db, baseline.generationId, checkpoint)
                 null -> validateShopSyncOrdinaryLocalProof(db, baseline.generationId, checkpoint)
             }
             if (scopeKey != null && physicalBefore != null && qualification != null &&
