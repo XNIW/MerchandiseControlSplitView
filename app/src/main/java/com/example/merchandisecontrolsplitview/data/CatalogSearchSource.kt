@@ -92,6 +92,45 @@ internal class QualifiedCatalogWindow {
 
     private var next: Next? = null
 
+    // A window may outlive several reads, never a new collection or Room
+    // invalidation. An ordinary-store receipt is not a Catalog body proof.
+    private data class ProvenBody(
+        val database: AppDatabase, val binding: BusinessDataScopeBinding,
+        val baseline: SyncRecoveryBaseline, val revision: Revision, val physical: String
+    )
+    private var proven: ProvenBody? = null
+
+    fun invalidate() {
+        proven = null
+        clear()
+    }
+
+    suspend fun validateBody(db: AppDatabase, binding: BusinessDataScopeBinding,
+        baseline: SyncRecoveryBaseline, checkpoint: ShopSyncRecoveryCheckpoint
+    ) {
+        check(db.inTransaction())
+        fun current(): ProvenBody? {
+            val files = db.ordinaryLocalQualification?.catalogFileStamp() ?: return null
+            val revision = revision(db) ?: return null
+            if (revision.generation != baseline.generationId) return null
+            return ProvenBody(db, binding, baseline, revision, files)
+        }
+        val previous = proven
+        proven = null
+        val before = current()
+        if (before != null && before == previous && before == current()) {
+            currentCoroutineContext().ensureActive()
+            proven = before
+            return
+        }
+        // A newly proven body can have a different prefix even when its
+        // first row after the old cursor happens to be the same.
+        clear()
+        validateShopSyncCommittedCatalogProof(db, baseline.generationId, checkpoint)
+        currentCoroutineContext().ensureActive()
+        if (before != null && before == current()) proven = before
+    }
+
     // A write can precede Room's observer notification. Inside the same
     // transaction total_changes tracks the writer's own changes, data_version
     // tracks commits by other connections. Never reuse an unknown revision.

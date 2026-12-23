@@ -83,6 +83,25 @@ internal class OrdinaryLocalStoreQualification(
         return StoreStamp(main, contentFence, task126OwnerHash("$contentFence:${changeTime(mainBefore)}"))
     }
 
+    // Process-local and only in combination with Room's transaction and
+    // SQLite revision. Do not open or close a second descriptor on a live
+    // SQLite store to obtain this stamp. Never persist it as a witness.
+    fun catalogFileStamp(): String? {
+        val opened = openedStore ?: return null
+        return fileOperation {
+            fun stamp(stat: StructStat) = listOf(stat.st_dev, stat.st_ino, stat.st_mode,
+                stat.st_size, stat.st_mtim.tv_sec, stat.st_mtim.tv_nsec, changeTime(stat)).joinToString(":")
+            if (lstatOrNull(rollbackJournal) != null) return@fileOperation null
+            val main = regularFile(databaseFile) ?: return@fileOperation null
+            if (identity(main) != opened.main || main.st_size == 0L) return@fileOperation null
+            val log = regularFile(wal) ?: return@fileOperation null
+            val index = regularFile(shm) ?: return@fileOperation null
+            if (!sameFile(main, regularFile(databaseFile)) || !sameFile(log, regularFile(wal)) ||
+                !sameFile(index, regularFile(shm)) || lstatOrNull(rollbackJournal) != null) return@fileOperation null
+            listOf(main, log, index).joinToString("|") { stamp(it) }
+        }
+    }
+
     fun matches(scopeKey: String, fingerprint: String): Boolean = fileOperation {
         val stat = regularFile(witness) ?: return@fileOperation false
         if (stat.st_size !in 1L..MAX_WITNESS_BYTES) return@fileOperation false

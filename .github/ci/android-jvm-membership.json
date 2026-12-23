@@ -4383,6 +4383,10 @@
         },
         {
           "classname": "com.example.merchandisecontrolsplitview.data.ShopSyncRecoveryCoordinatorTest",
+          "name": "scopedCatalogWindowRejectsInheritedRollbackAndChangesOnAnotherConnection"
+        },
+        {
+          "classname": "com.example.merchandisecontrolsplitview.data.ShopSyncRecoveryCoordinatorTest",
           "name": "scopedFilteredPaginationRechecksScopeGenerationAndCatalogOnEveryPage"
         },
         {
@@ -7774,7 +7778,7 @@
           "name": "visible summaries continue beyond one hundred without duplicate reload"
         }
       ],
-      "total": 1874,
+      "total": 1875,
       "class_count": 115,
       "allowed_skips": [
         {

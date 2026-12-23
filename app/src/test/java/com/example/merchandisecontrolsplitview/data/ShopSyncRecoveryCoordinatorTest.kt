@@ -3790,6 +3790,48 @@ class ShopSyncRecoveryCoordinatorTest {
     }
 
     @Test
+    fun scopedCatalogWindowRejectsInheritedRollbackAndChangesOnAnotherConnection() = runTest {
+        seedVerifiedSameScopeRecovery()
+        db.close()
+        db = AppDatabase.openOrdinaryDatabase(app, ACTIVE_DATABASE)
+        repository = DefaultInventoryRepository(db)
+        val state = repository.resolveOfflineBusinessDataScope(activeScope(), canWrite = false)
+        val guarded = DefaultInventoryRepository(db, CatalogSyncStateTracker(state))
+        val window = QualifiedCatalogWindow()
+        val request = QualifiedCatalogRequest("Target supplier", 0)
+        suspend fun read() = guarded.readQualifiedCatalog(activeScope(), request, window)
+        assertEquals("target-barcode", requireNotNull(read()).products.single().product.barcode)
+        assertEquals("Target supplier", requireNotNull(read()).products.single().supplierName)
+
+        val second = openDatabase(ACTIVE_DATABASE)
+        try {
+            val update = "UPDATE suppliers SET name=?"
+            second.openHelper.writableDatabase.execSQL(update, arrayOf("Unverified"))
+            assertNull(read())
+            // Debug coroutines can copy IllegalStateException while recovering
+            // the stack trace. Use a unique sentinel with no copy constructor.
+            class Rollback(val token: Any) : RuntimeException()
+            val rollback = Rollback(Any())
+            val result = runCatching {
+                db.withTransaction {
+                    db.openHelper.writableDatabase.execSQL(update, arrayOf("Target supplier"))
+                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { assertNull(read()) }
+                    assertNull(read())
+                    throw rollback
+                }
+            }
+            assertTrue(result.exceptionOrNull() === rollback)
+            assertNull(read())
+            second.openHelper.writableDatabase.execSQL(update, arrayOf("Target supplier"))
+            assertEquals("Target supplier", requireNotNull(read()).products.single().supplierName)
+            db.openHelper.writableDatabase.execSQL(update, arrayOf("Unverified"))
+            assertNull(read())
+        } finally {
+            second.close()
+        }
+    }
+
+    @Test
     fun scopedFilteredPaginationRechecksScopeGenerationAndCatalogOnEveryPage() = runTest {
         val seed = targetFixture()
         val first = (seed.rows.getValue(ShopSyncRowDomain.PRODUCTS) as ShopSyncRows.Products).values.single()
@@ -3827,6 +3869,25 @@ class ShopSyncRecoveryCoordinatorTest {
         assertNull(guarded.readQualifiedCatalog(activeScope(), request.copy(page = 2), cursor))
         db.syncRecoveryBaselineDao().upsert(baseline)
         assertEquals(20, page(0).products.size)
+        // No physical stamp is available on this builder. Even with the
+        // same SQL revision and valid first hit, a new full qualification
+        // must not reuse the previous cursor.
+        val queries = java.util.concurrent.ConcurrentLinkedQueue<List<Any?>>()
+        val observer = openDatabase(ACTIVE_DATABASE, androidx.room.RoomDatabase.QueryCallback { sql, values ->
+            if ("p.barcode >= COALESCE" in sql) queries.add(values.toList())
+        })
+        try {
+            val independent = QualifiedCatalogWindow()
+            val reopened = DefaultInventoryRepository(observer, CatalogSyncStateTracker(state))
+            val firstPage = requireNotNull(reopened.readQualifiedCatalog(activeScope(), request, independent))
+            assertEquals(products.take(20).map { it.barcode }, firstPage.products.map { it.product.barcode })
+            queries.clear()
+            val secondPage = requireNotNull(reopened.readQualifiedCatalog(activeScope(), request.copy(page = 1), independent))
+            assertEquals(products.drop(20).take(20).map { it.barcode }, secondPage.products.map { it.product.barcode })
+            val values = queries.first()
+            assertNull(values[values.size - 2])
+            assertEquals(128, (values.last() as Number).toInt())
+        } finally { observer.close() }
         db.openHelper.writableDatabase.execSQL("UPDATE suppliers SET name='unverified Supplier'")
         assertNull(guarded.readQualifiedCatalog(activeScope(), request.copy(page = 1), cursor))
     }
