@@ -4383,6 +4383,10 @@
         },
         {
           "classname": "com.example.merchandisecontrolsplitview.data.ShopSyncRecoveryCoordinatorTest",
+          "name": "scopedFilteredPaginationRechecksScopeGenerationAndCatalogOnEveryPage"
+        },
+        {
+          "classname": "com.example.merchandisecontrolsplitview.data.ShopSyncRecoveryCoordinatorTest",
           "name": "scopedHistoryReadsCommittedBodiesWithoutQualifyingUnrelatedPrices"
         },
         {
@@ -4496,6 +4500,10 @@
         {
           "classname": "com.example.merchandisecontrolsplitview.data.StorefrontProductPagingProjectionTest",
           "name": "cloud confirmation reattaches after same scope cutover and rejects another owner"
+        },
+        {
+          "classname": "com.example.merchandisecontrolsplitview.data.StorefrontProductPagingProjectionTest",
+          "name": "filteredWindowKeepsLookaheadAndDiscardsOldPositionsBeforeInvalidationDelivery"
         },
         {
           "classname": "com.example.merchandisecontrolsplitview.data.StorefrontProductPagingProjectionTest",
@@ -7766,7 +7774,7 @@
           "name": "visible summaries continue beyond one hundred without duplicate reload"
         }
       ],
-      "total": 1872,
+      "total": 1874,
       "class_count": 115,
       "allowed_skips": [
         {
