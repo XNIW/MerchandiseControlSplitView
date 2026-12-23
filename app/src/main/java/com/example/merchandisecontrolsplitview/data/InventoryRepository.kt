@@ -2162,8 +2162,10 @@ class DefaultInventoryRepository(
                 "category_remote_refs", "pending_catalog_tombstones", "sync_recovery_manifest",
                 "sync_recovery_baseline", "business_data_scope_binding", "sync_event_device_state",
                 "sync_event_watermarks", "sync_recovery_journal", emitInitialState = true
-            ), requests
-        ) { _, request -> request }.mapLatest { request -> readQualifiedCatalog(scope, request) }
+            ).map { QualifiedCatalogWindow() }, requests
+        ) { window, request -> window to request }.mapLatest { (window, request) ->
+            readQualifiedCatalog(scope, request, window)
+        }
     }
 
     @OptIn(ExperimentalCoroutinesApi::class)
@@ -2193,20 +2195,25 @@ class DefaultInventoryRepository(
         }
 
     internal suspend fun readQualifiedCatalog(
-        scope: Task126OwnerStoreScope, request: QualifiedCatalogRequest
+        scope: Task126OwnerStoreScope, request: QualifiedCatalogRequest,
+        window: QualifiedCatalogWindow = QualifiedCatalogWindow()
     ): QualifiedCatalogPage? = readQualifiedDomain(scope, ScopedReadDomain.CATALOG) {
         require(request.page >= 0)
+        val query = request.filter?.trim().orEmpty()
+        if (request.pending || request.exact || query.isEmpty()) window.clear()
         if (request.pending) return@readQualifiedDomain QualifiedCatalogPage(request, emptyList(), false)
         val rows = if (request.exact) {
             val product = request.filter?.let { productDao.findByBarcode(it) }
             if (product == null) emptyList() else productDao.getCurrentDetailsByIds(listOf(product.id))
-        } else productDao.getCurrentDetailsPage(request.filter, QUALIFIED_CATALOG_PAGE_SIZE + 1,
+        } else if (query.isNotEmpty()) {
+            window.read(db, query, request.page)
+        } else productDao.unfilteredCatalogPage(QUALIFIED_CATALOG_PAGE_SIZE + 1,
             request.page.toLong() * QUALIFIED_CATALOG_PAGE_SIZE)
         val currentRows = rows.take(QUALIFIED_CATALOG_PAGE_SIZE).map { row ->
             row.copy(product = row.product.copy(oldPurchasePrice = null, oldRetailPrice = null))
         }
         QualifiedCatalogPage(request, currentRows, rows.size > QUALIFIED_CATALOG_PAGE_SIZE)
-    }
+    }.also { if (it == null) window.clear() }
 
     private enum class ScopedReadDomain { CATALOG, HISTORY }
 

@@ -131,6 +131,46 @@ class CatalogDiskTest {
             val found = repo.findProductByBarcode(code(count))
             println("CATALOG_DISK products=$count case=scan totalNs=" + (System.nanoTime() - start))
             assertEquals(code(count), found?.barcode)
+            // Real Room queries on disk. A correct offset-only implementation
+            // would return all identifiers too, but repeatedly read the prefix.
+            db.syncRecoveryBaselineDao().upsert(SyncRecoveryBaseline(
+                generationId = "g1", ownerHash = "owner", storeScope = "shop", shopId = "shop",
+                deviceId = "device", scopeKind = "kind", scopeKey = "scope", checkpointJson = "{}", activatedAtMs = 1L))
+            val window = QualifiedCatalogWindow()
+            suspend fun read(page: Int): List<String> {
+                statements.clear()
+                return db.withTransaction {
+                    window.read(db, "T20-000", page).map { it.product.barcode }
+                }
+            }
+            fun cursors() = statements.filter { "p.barcode >= COALESCE" in it.first }.map { (_, values) ->
+                values[values.size - 2] to (values.last() as Number).toInt()
+            }
+            val all = mutableListOf<String>()
+            for (page in 0 until 50) {
+                val rows = read(page)
+                assertEquals(if (page == 49) 19 else 21, rows.size)
+                all.addAll(rows.take(20))
+                if (page == 0) assertEquals(listOf(null to 128), cursors())
+                else {
+                    val queries = cursors()
+                    assertEquals(code(20 * page) to 21, queries.first())
+                    // The final page may also need to discard SQL prefilter false positives.
+                    if (page < 49) assertEquals(1, queries.size)
+                }
+            }
+            assertEquals((1..999).map(::code), all)
+            read(0)
+            db.productDao().insert(Product(barcode = code(0), productName = "Inserted before cursor"))
+            assertEquals(code(20), read(1).first())
+            assertEquals(null to 128, cursors().first())
+            val second = Room.databaseBuilder(app, AppDatabase::class.java, name)
+                .allowMainThreadQueries().build()
+            try {
+                second.productDao().delete(requireNotNull(second.productDao().findByBarcode(code(0))))
+                assertEquals(code(41), read(2).first())
+                assertEquals(null to 128, cursors().first())
+            } finally { second.close() }
         } finally {
             db.close()
             app.deleteDatabase(name)

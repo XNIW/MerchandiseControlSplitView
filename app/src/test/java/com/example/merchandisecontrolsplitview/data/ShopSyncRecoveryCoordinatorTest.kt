@@ -3790,6 +3790,48 @@ class ShopSyncRecoveryCoordinatorTest {
     }
 
     @Test
+    fun scopedFilteredPaginationRechecksScopeGenerationAndCatalogOnEveryPage() = runTest {
+        val seed = targetFixture()
+        val first = (seed.rows.getValue(ShopSyncRowDomain.PRODUCTS) as ShopSyncRows.Products).values.single()
+        val products = (1..61).map { index ->
+            val code = index.toString().padStart(6, '0')
+            val row = if (index == 1) first else first.copy(
+                id = "30000000-0000-4000-8000-" + index.toString().padStart(12, '0'),
+                primaryImageVersionId = null, primaryImageUpdatedAt = null)
+            row.copy(barcode = "T20-$code", productName = "Café 商品 $code")
+        }
+        remote = RecoveryRemoteFixture(ordinaryDeltaFixture(seed, products, 42L, emptyMap()))
+        seedVerifiedSameScopeRecovery(PagedRecoveryRemoteFixture(remote))
+        val state = repository.resolveOfflineBusinessDataScope(activeScope(), canWrite = false)
+        val guarded = DefaultInventoryRepository(db, CatalogSyncStateTracker(state))
+        val cursor = QualifiedCatalogWindow()
+        val request = QualifiedCatalogRequest("T20-000", 0)
+        suspend fun page(number: Int) = requireNotNull(
+            guarded.readQualifiedCatalog(activeScope(), request.copy(page = number), cursor))
+        for (number in listOf(0, 1, 2, 3, 0, 2, 1)) {
+            val result = page(number)
+            assertEquals(products.drop(20 * number).take(20).map { it.barcode },
+                result.products.map { it.product.barcode })
+            assertEquals(number < 3, result.hasMore)
+        }
+        val exact = QualifiedCatalogRequest("T20-000061", 0, exact = true)
+        val hit = requireNotNull(guarded.readQualifiedCatalog(activeScope(), exact, cursor))
+        assertEquals(products.last().barcode, hit.products.single().product.barcode)
+        assertFalse(hit.hasMore)
+        assertEquals(20, page(0).products.size)
+        val foreign = task126ActiveOwnerStoreScope("foreign-owner", selectedShop())
+        assertNull(guarded.readQualifiedCatalog(foreign, request.copy(page = 1), cursor))
+        assertEquals(products[20].barcode, page(1).products.first().product.barcode)
+        val baseline = requireNotNull(db.syncRecoveryBaselineDao().get())
+        db.syncRecoveryBaselineDao().upsert(baseline.copy(generationId = "foreign-generation"))
+        assertNull(guarded.readQualifiedCatalog(activeScope(), request.copy(page = 2), cursor))
+        db.syncRecoveryBaselineDao().upsert(baseline)
+        assertEquals(20, page(0).products.size)
+        db.openHelper.writableDatabase.execSQL("UPDATE suppliers SET name='unverified Supplier'")
+        assertNull(guarded.readQualifiedCatalog(activeScope(), request.copy(page = 1), cursor))
+    }
+
+    @Test
     fun scopedCatalogSearchVerifiesCurrentRelationsWithoutQualifyingHistoryOrPrices() = runTest {
         remote = RecoveryRemoteFixture(v2HistoryFixture())
         seedVerifiedSameScopeRecovery()
@@ -4690,9 +4732,10 @@ class ShopSyncRecoveryCoordinatorTest {
         } finally { sql.endTransaction() }
     }
 
-    private suspend fun seedVerifiedSameScopeRecovery() {
+    private suspend fun seedVerifiedSameScopeRecovery(recoveryRemote: ShopSyncReadRemoteDataSource = remote) {
         seedOldMismatchGeneration()
-        assertTrue(coordinator().recover(ACCOUNT, selectedShop(), activeScope()) is ShopSyncRecoveryResult.Activated)
+        val result = coordinator(recoveryRemote = recoveryRemote).recover(ACCOUNT, selectedShop(), activeScope())
+        assertTrue(result.toString(), result is ShopSyncRecoveryResult.Activated)
         val baseline = requireNotNull(db.syncRecoveryBaselineDao().get())
         validateShopSyncActiveReceipt(db, baseline.generationId, decodeRecoveryCheckpointJson(baseline.checkpointJson))
         assertEquals(activeScope().ownerHash, db.businessDataScopeBindingDao().get()?.ownerHash)

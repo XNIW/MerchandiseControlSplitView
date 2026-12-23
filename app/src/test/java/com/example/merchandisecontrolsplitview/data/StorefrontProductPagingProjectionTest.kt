@@ -3,6 +3,7 @@ package com.example.merchandisecontrolsplitview.data
 import android.content.Context
 import androidx.paging.PagingSource
 import androidx.room.Room
+import androidx.room.withTransaction
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -190,6 +191,37 @@ class StorefrontProductPagingProjectionTest {
         assertEquals(listOf("000041"), first("café"))
         assertEquals(listOf("000041"), first("CAFE\u0301"))
         assertEquals(listOf("000041"), first("TERra"))
+    }
+
+    @Test
+    fun filteredWindowKeepsLookaheadAndDiscardsOldPositionsBeforeInvalidationDelivery() = runTest {
+        val dao = db.productDao()
+        val window = QualifiedCatalogWindow()
+        val baseline = SyncRecoveryBaseline(generationId = "first", ownerHash = "owner",
+            storeScope = "shop", shopId = "shop", deviceId = "device", scopeKind = "kind",
+            scopeKey = "scope", checkpointJson = "{}", activatedAtMs = 1L)
+        db.syncRecoveryBaselineDao().upsert(baseline)
+        dao.insertAll((1..80).reversed().map { product("SKU-" + it.toString().padStart(3, '0'), "Café") })
+        suspend fun page(n: Int, filter: String = "café") = db.withTransaction {
+            window.read(db, filter, n).map { it.product.barcode }
+        }
+        assertEquals("SKU-021", page(0).last())
+        assertEquals("SKU-021", page(1).first())
+        // A commit on the same connection shifts the entire next page,
+        // even before the Room invalidation listener gets a chance to run.
+        dao.insert(product("SKU-000", "CAFE\u0301"))
+        assertEquals("SKU-040", page(2).first())
+        assertEquals("SKU-020", page(1).first())
+        dao.delete(requireNotNull(dao.findByBarcode("SKU-000")))
+        assertEquals("SKU-041", page(2).first())
+        assertEquals(emptyList<String>(), page(3, "missing"))
+        assertEquals("SKU-061", page(3).first())
+        assertEquals("SKU-001", page(0).first())
+        db.syncRecoveryBaselineDao().upsert(baseline.copy(generationId = "second"))
+        assertEquals("SKU-021", page(1).first())
+        assertEquals("SKU-041", page(2, "SKU-").first())
+        assertEquals(20, page(3).size)
+        assertEquals(emptyList<String>(), page(4))
     }
 
     private fun refresh() = PagingSource.LoadParams.Refresh<Int>(
