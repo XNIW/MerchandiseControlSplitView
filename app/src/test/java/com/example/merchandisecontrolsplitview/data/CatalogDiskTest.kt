@@ -8,7 +8,12 @@ import androidx.room.withTransaction
 import java.util.UUID
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.Executor
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -37,6 +42,52 @@ class CatalogDiskTest {
             val page = repo.getCurrentDetailsPaged("Prova", null).load(PagingSource.LoadParams.Refresh(40, 20, false))
             assertEquals("000001", (page as PagingSource.LoadResult.Page).data.single().product.barcode)
         } finally { db.close() }
+    }
+
+    @Test
+    fun catalogAvailabilityUsesCommittedWalSnapshotDuringBackgroundWriter() = runBlocking {
+        val app: Context = RuntimeEnvironment.getApplication()
+        val name = "catalog-read-" + UUID.randomUUID()
+        val db = Room.databaseBuilder(app, AppDatabase::class.java, name)
+            .setJournalMode(RoomDatabase.JournalMode.WRITE_AHEAD_LOGGING).build()
+        try {
+            val repo = DefaultInventoryRepository(db)
+            val shop = Task126OwnerStoreScope("owner", "shop:a", "local")
+            db.businessDataScopeBindingDao().upsert(BusinessDataScopeBinding.from(shop, 1))
+            val baseline = SyncRecoveryBaseline(generationId = "g1", ownerHash = shop.ownerHash,
+                storeScope = shop.storeId, shopId = "A", deviceId = "device", scopeKind = "shop",
+                scopeKey = "scope", checkpointJson = "{}", activatedAtMs = 1)
+            db.syncRecoveryBaselineDao().upsert(baseline)
+            assertEquals(CatalogCopy.UNAVAILABLE, repo.catalogCopy(shop))
+            db.syncEventDeviceStateDao().insert(SyncEventDeviceState(deviceId = "device", createdAtMs = 1))
+            assertEquals(CatalogCopy.COMPLETE, repo.catalogCopy(shop))
+            val entered = CompletableDeferred<Unit>()
+            val resume = CompletableDeferred<Unit>()
+            val writer = async(Dispatchers.IO) {
+                db.withTransaction {
+                    db.syncRecoveryBaselineDao().upsert(baseline.copy(deviceId = "other"))
+                    entered.complete(Unit)
+                    resume.await()
+                }
+            }
+            try {
+                withTimeout(5_000) {
+                    entered.await()
+                    assertEquals(CatalogCopy.COMPLETE, repo.catalogCopy(shop))
+                    assertEquals(CatalogCopy.COMPLETE, repo.observeCatalogCopy(shop).first())
+                }
+            } finally { resume.complete(Unit) }
+            writer.await()
+            assertEquals(CatalogCopy.UNAVAILABLE, repo.catalogCopy(shop))
+            for (invalid in listOf(baseline.copy(shopId = "b"), baseline.copy(ownerHash = "different"),
+                baseline.copy(storeScope = "shop:b"))) {
+                db.syncRecoveryBaselineDao().upsert(invalid)
+                assertEquals(CatalogCopy.UNAVAILABLE, repo.catalogCopy(shop))
+            }
+        } finally {
+            db.close()
+            app.deleteDatabase(name)
+        }
     }
 
     @Test

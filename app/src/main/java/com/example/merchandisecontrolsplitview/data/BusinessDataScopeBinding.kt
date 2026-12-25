@@ -1,6 +1,7 @@
 package com.example.merchandisecontrolsplitview.data
 
 import androidx.room.Dao
+import androidx.room.Embedded
 import androidx.room.Entity
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
@@ -48,8 +49,33 @@ data class BusinessDataScopeBinding(
             )
     }
 }
+/** All fields come from one committed read, even while a recovery writer
+ * is preparing a new generation. No catalog content is cached here. */
+data class CatalogCopySnapshot(
+    @Embedded val binding: BusinessDataScopeBinding,
+    val baselineId: Int?,
+    val baselineOwner: String?,
+    val baselineStore: String?,
+    val baselineShop: String?,
+    val baselineDevice: String?,
+    val currentDevice: String?,
+    val hasProducts: Boolean
+)
+
 @Dao
 interface BusinessDataScopeBindingDao {
+    @Query("""
+        SELECT b.*, r.id AS baselineId, r.ownerHash AS baselineOwner,
+            r.storeScope AS baselineStore, r.shopId AS baselineShop,
+            r.deviceId AS baselineDevice, d.deviceId AS currentDevice,
+            EXISTS(SELECT 1 FROM products LIMIT 1) AS hasProducts
+        FROM business_data_scope_binding AS b
+        LEFT JOIN sync_recovery_baseline AS r ON r.id = 1
+        LEFT JOIN sync_event_device_state AS d ON d.id = 1
+        WHERE b.id = 1
+    """)
+    suspend fun catalogCopySnapshot(): CatalogCopySnapshot?
+
     @Query("SELECT * FROM business_data_scope_binding WHERE id = 1 LIMIT 1")
     suspend fun get(): BusinessDataScopeBinding?
 

@@ -38,6 +38,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ProcessLifecycleOwner
@@ -195,6 +196,7 @@ open class MerchandiseControlApplication : Application() {
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private val shopContextRecoveryLock = Any()
     private var shopContextRecoveryJob: Job? = null
+    private var foregroundContextRetry: Job? = null
     private var lastShopDeviceRegistrationScope: String? = null
     private var lastShopDeviceRegistrationAtMs: Long = 0L
     private var shopDeviceStatusPollingJob: Job? = null
@@ -254,6 +256,7 @@ open class MerchandiseControlApplication : Application() {
             historySessionPushCoordinator.onAppForeground()
             catalogAutoSyncCoordinator.onAppForeground()
             retryShopContextIfNeeded("foreground")
+            startForegroundContextRetry()
             schedulePendingBusinessRecovery("foreground")
             registerShopDeviceBestEffort(authManager.state.value, "foreground")
             startShopDeviceStatusPolling()
@@ -264,6 +267,8 @@ open class MerchandiseControlApplication : Application() {
             realtimeRefreshCoordinator.onAppBackground()
             historySessionPushCoordinator.onAppBackground()
             catalogAutoSyncCoordinator.onAppBackground()
+            foregroundContextRetry?.cancel()
+            foregroundContextRetry = null
             stopShopDeviceStatusPolling()
         }
     }
@@ -276,7 +281,9 @@ open class MerchandiseControlApplication : Application() {
         DefaultInventoryRepository(
             db = database,
             businessDataScopeRuntimeGuard = catalogSyncStateTracker,
-            shopSyncReadRemoteDataSource = shopSyncReadRemoteDataSource
+            shopSyncReadRemoteDataSource = shopSyncReadRemoteDataSource,
+            catalogTransport = { catalogRemoteDataSource },
+            priceCacheDirectory = cacheDir
         )
     }
 
@@ -1467,6 +1474,29 @@ open class MerchandiseControlApplication : Application() {
             networkCallback = callback
         }.onFailure { throwable ->
             Log.w(TAG, "Network: registrazione callback auto-sync fallita", throwable)
+        }
+    }
+
+    // A cold start can lose the linked-shops read while Android's network
+    // remains validated. The device poller is suspended until that read succeeds.
+    // Retry only that read, sharing its existing single flight. Loading must not
+    // reset the delay, and local access alone never authorizes a cloud write.
+    private fun startForegroundContextRetry() {
+        if (foregroundContextRetry?.isActive == true) return
+        foregroundContextRetry = appScope.launch {
+            combine(authManager.state, shopContextRepository.state,
+                catalogSyncStateTracker.networkAvailable, ::recoverableShopOwner)
+                .distinctUntilChanged().collectLatest { owner ->
+                    if (owner == null) return@collectLatest
+                    var interval = 5_000L
+                    while (true) {
+                        delay(interval)
+                        if (recoverableShopOwner(authManager.state.value, shopContextRepository.state.value,
+                                catalogSyncStateTracker.networkAvailable.value) != owner) break
+                        retryShopContextIfNeeded("foreground_context_retry")
+                        interval = minOf(interval * 2, 300_000L)
+                    }
+                }
         }
     }
 
@@ -2681,6 +2711,15 @@ internal fun allowsResolvedBusinessDataScope(
     val boundScope = state.boundScope ?: return false
     return Task126OwnerStoreGate.validate(boundScope, activeScope) ==
         Task126OwnerStoreGateDecision.Allowed
+}
+
+internal fun recoverableShopOwner(
+    auth: AuthState,
+    context: com.example.merchandisecontrolsplitview.data.ShopContext,
+    networkAvailable: Boolean?
+): String? = (auth as? AuthState.SignedIn)?.userId?.takeIf {
+    networkAvailable == true && context.ownerUserId == it &&
+        !context.syncAllowed && context.localAccessAllowed
 }
 
 internal fun shouldRetryShopContext(

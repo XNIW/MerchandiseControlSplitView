@@ -17,6 +17,7 @@ class DeviceGuardedCatalogRemoteDataSource(
     private val delegate: CatalogRemoteDataSource,
     private val authorization: ShopDeviceAuthorizationRepository
 ) : CatalogRemoteDataSource {
+    override val requiresProductReceipts: Boolean get() = true
     override val isConfigured: Boolean get() = delegate.isConfigured
 
     override suspend fun upsertSuppliers(rows: List<InventorySupplierRow>): Result<Unit> =
@@ -49,24 +50,24 @@ class DeviceGuardedCatalogRemoteDataSource(
             delegate.upsertProducts(rows, shopId)
         }
 
-    override suspend fun patchProduct(
-        id: String,
-        ownerUserId: String,
-        patch: InventoryProductPatch
-    ): Result<Unit> =
-        guardedCloudWrite(authorization, "catalog_patch_product") {
-            delegate.patchProduct(id, ownerUserId, patch)
+    override suspend fun additionalPrices(
+        shop: String, product: String, device: String, before: Long?
+    ): Result<List<AdditionalPrice>> =
+        guardedCloudWrite(authorization, "catalog_read_additional_prices", shop) {
+            delegate.additionalPrices(shop, product, device, before)
         }
 
-    override suspend fun patchProduct(
-        id: String,
-        ownerUserId: String,
-        shopId: String?,
-        patch: InventoryProductPatch
-    ): Result<Unit> =
-        guardedCloudWrite(authorization, "catalog_patch_product", shopId) {
-            delegate.patchProduct(id, ownerUserId, shopId, patch)
+    // No unconditional product PATCH on a network adapter. Legacy
+    // attempts lacking an expected version must stay local for review.
+    override suspend fun applyProductWithReceipt(
+        id: String, owner: String, shop: String, device: String,
+        operation: CatalogProductOperation, expected: String, patch: InventoryProductPatch
+    ): Result<CatalogProductResult> {
+        val frozen = patch.copy(changedFields = patch.changedFields.toSet())
+        return guardedCloudWrite(authorization, "catalog_apply_product", shop) {
+            delegate.applyProductWithReceipt(id, owner, shop, device, operation, expected, frozen)
         }
+    }
 
     override suspend fun patchProductConditionally(
         id: String,
@@ -76,6 +77,9 @@ class DeviceGuardedCatalogRemoteDataSource(
         expectedUpdatedAt: String,
         expectedDeletedAt: String?
     ): Result<List<InventoryProductRow>> {
+        if (shopId.isNullOrBlank() || expectedUpdatedAt.isBlank()) {
+            return Result.failure(IllegalArgumentException("catalog_missing_shop_or_version"))
+        }
         val sealedPatch = patch.copy(changedFields = patch.changedFields.toSet())
         return guardedCloudWrite(authorization, "catalog_patch_product_conditional", shopId) {
             delegate.patchProductConditionally(id, ownerUserId, shopId, sealedPatch, expectedUpdatedAt, expectedDeletedAt)

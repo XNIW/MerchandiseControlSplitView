@@ -868,8 +868,7 @@ private fun PriceHistoryBottomSheetHost(
 ) {
     val scope = rememberCoroutineScope()
     var sheetProduct by remember(product.id) { mutableStateOf(product) }
-    val purchase by viewModel.getPriceSeries(product.id, "PURCHASE").collectAsState(emptyList())
-    val retail by viewModel.getPriceSeries(product.id, "RETAIL").collectAsState(emptyList())
+    val (purchase, retail) = rememberPriceSeries(viewModel, product.id, true)
 
     key(product.id) {
         PriceHistoryBottomSheet(

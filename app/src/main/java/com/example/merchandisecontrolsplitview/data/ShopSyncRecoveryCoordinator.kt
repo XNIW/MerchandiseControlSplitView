@@ -212,6 +212,12 @@ internal object ShopSyncRecoveryTestHooks {
     @Volatile
     var activationWriterTiming: ((String, Long) -> Unit)? = null
 
+    /** Optional breakdown independent of the existing writer/transition clocks. */
+    @Volatile
+    var activationPhaseTiming: ((String, Long) -> Unit)? = null
+
+    fun phase(name: String) = observeTiming(activationPhaseTiming, name)
+
     /** The whole acquired business transition fence, distinct from its Room transaction. */
     @Volatile
     var activationBoundaryTiming: ((String, Long) -> Unit)? = null
@@ -269,6 +275,7 @@ internal object ShopSyncRecoveryTestHooks {
 
     fun reset() {
         activationWriterTiming = null
+        activationPhaseTiming = null
         activationBoundaryTiming = null
         activationTransitionTiming = null
         timingObservationError = null
@@ -801,7 +808,28 @@ internal class ShopSyncRecoveryCoordinator(
                     stagingDatabaseName = stagingName
                 )
             )
+            ShopSyncRecoveryTestHooks.phase("ready")
             ShopSyncRecoveryTestHooks.afterReadyJournalPersisted?.invoke()
+            val prepared = if (!replaceConfirmed && legacyResume == null) {
+                val previous = activeDb.syncRecoveryBaselineDao().get()
+                val stage = requireNotNull(stagingDb)
+                val next = stage.syncRecoveryBaselineDao().get()
+                if (previous != null && next != null && previous.generationId != generationId &&
+                    next.generationId == generationId && next.checkpointJson == checkpointJson &&
+                    previous.ownerHash == activeScope.ownerHash && previous.storeScope == activeScope.storeId &&
+                    previous.shopId == shopId && previous.deviceId == currentDevice &&
+                    previous.scopeKind == next.scopeKind && previous.scopeKey == next.scopeKey &&
+                    stage.openHelper.readableDatabase.path?.let { File(it).canonicalFile } == stagingFile.canonicalFile &&
+                    activeDb.productDao().count() >= 4_096 &&
+                    leaseStillValid(accountId, shopId, currentDevice)
+                ) {
+                    enforceGenerationStorageBudget(stagingFile, activationReady = true, sameScopeOverlay = true)
+                    val candidate = PreparedManifestActivation(activeDb, stage,
+                        requireOwnedJournal(generationId), previous, next)
+                    if (candidate.prepare()) candidate else null
+                } else null
+            } else null
+            var retained = false
             activationBoundary {
                 if (!leaseStillValid(accountId, shopId, currentDevice)) {
                     throw ShopSyncContractException("recovery_lease_invalid_before_activation")
@@ -809,7 +837,8 @@ internal class ShopSyncRecoveryCoordinator(
                 // Ricalcolato dentro lo stesso boundary che serializza il commit:
                 // un writer precedente non può rendere stale size/free-space.
                 enforceGenerationStorageBudget(stagingFile, activationReady = true, sameScopeOverlay = !replaceConfirmed)
-                activateAtomically(
+                retained = activateAtomically(
+                    prepared = prepared,
                     accountId = accountId,
                     shopId = shopId,
                     activeScope = activeScope,
@@ -835,6 +864,7 @@ internal class ShopSyncRecoveryCoordinator(
                 }
             }
 
+            if (retained) prepared?.retirePrevious()
             val markerAfterActivation = fetchConvergenceMarker(
                 accountId = accountId,
                 shopId = shopId,
@@ -1833,6 +1863,7 @@ internal class ShopSyncRecoveryCoordinator(
     }
 
     private suspend fun activateAtomically(
+        prepared: PreparedManifestActivation?,
         accountId: String,
         shopId: String,
         activeScope: Task126OwnerStoreScope,
@@ -1842,7 +1873,7 @@ internal class ShopSyncRecoveryCoordinator(
         stagingName: String,
         stagingDb: AppDatabase,
         replaceConfirmed: Boolean
-    ) {
+    ): Boolean {
         val mainSql = activeDb.openHelper.writableDatabase
         val sameScope = !replaceConfirmed
         if (sameScope) {
@@ -1860,10 +1891,12 @@ internal class ShopSyncRecoveryCoordinator(
                 throw ShopSyncContractException("recovery_overlay_staging_path_invalid")
             }
         }
+        ShopSyncRecoveryTestHooks.phase("waiting")
         val writerObserver = ShopSyncRecoveryTestHooks.activationWriterTiming
         var writerObserved = false
         try {
-        activeDb.withTransaction {
+        return activeDb.withTransaction {
+            ShopSyncRecoveryTestHooks.phase("writer")
             if (writerObserver != null) {
                 writerObserved = true
                 ShopSyncRecoveryTestHooks.observeTiming(writerObserver, "acquired")
@@ -1890,49 +1923,74 @@ internal class ShopSyncRecoveryCoordinator(
             ) {
                 throw ShopSyncContractException("recovery_journal_cas_failed")
             }
-            val stageSql = stagingDb.openHelper.readableDatabase
-            // Keep all reads/joins on the live Room writer without ATTACH, which
-            // Android disables WAL for and whose aliases are connection-local.
-            // Only transaction-local TEMP tables are added, streamed with one
-            // prepared insert per table; no durable schema or second store.
-            val sourceTables = if (sameScope) copyRecoverySourceToTemp(stageSql, mainSql) else emptyList()
+            val retain = sameScope && prepared != null && prepared.canPublish() &&
+                activeDb.businessDataScopeBindingDao().get()?.toOwnerStoreScope()?.let {
+                    Task126OwnerStoreGate.validate(it, activeScope)
+                } == Task126OwnerStoreGateDecision.Allowed
+            if (retain) ShopSyncRecoveryTestHooks.phase("retain")
             val previousResolutionBaseline = if (sameScope) activeDb.syncRecoveryBaselineDao().get() else null
             val preservedResolutionEntries = if (sameScope) readLocalBusinessEntries(activeDb, accountId, activeScope.storeId) else emptyList()
             val resolutionSnapshot = if (sameScope) loadBusinessResolutionSnapshot(activeDb, accountId, activeScope.storeId,
                 preservedResolutionEntries) else null
-            val overlay = if (sameScope) SameScopeRecoveryOverlay(mainSql, resolutionSnapshot,
-                preservedResolutionEntries.filter { it.eventType == BUSINESS_WRITE_EVENT &&
-                    resolutionSnapshot?.supersededAttempt(it) == true }.map { it.id }.toSet()).also { it.capture() } else null
-            val retainedBusinessTables = overlay?.unchangedBusinessTablesToRetain().orEmpty()
-            BUSINESS_DELETE_ORDER.filterNot { it in retainedBusinessTables }
-                .forEach { mainSql.execSQL("DELETE FROM `$it`") }
-            BUSINESS_COPY_ORDER.forEach { spec ->
-                if (spec.table !in retainedBusinessTables) {
-                    if (overlay != null) overlay.copyRemoteTable(spec.table) else copyTable(stageSql, mainSql, spec)
+            val stageSql = stagingDb.openHelper.readableDatabase
+            val sourceTables: List<String>
+            val overlay: SameScopeRecoveryOverlay?
+            val advancedEqualManifest: Boolean
+            if (retain) {
+                sourceTables = emptyList()
+                overlay = null
+                advancedEqualManifest = true
+            } else {
+                // Keep all reads/joins on the live Room writer without ATTACH, which
+                // Android disables WAL for and whose aliases are connection-local.
+                // Only transaction-local TEMP tables are added, streamed with one
+                // prepared insert per table; no durable schema or second store.
+                ShopSyncRecoveryTestHooks.phase("source")
+                sourceTables = if (sameScope) copyRecoverySourceToTemp(stageSql, mainSql) else emptyList()
+                ShopSyncRecoveryTestHooks.phase("capture")
+                overlay = if (sameScope) SameScopeRecoveryOverlay(mainSql, resolutionSnapshot,
+                    preservedResolutionEntries.filter { it.eventType == BUSINESS_WRITE_EVENT &&
+                        resolutionSnapshot?.supersededAttempt(it) == true }.map { it.id }.toSet()).also { it.capture() } else null
+                ShopSyncRecoveryTestHooks.phase("compare")
+                val retainedBusinessTables = overlay?.unchangedBusinessTablesToRetain().orEmpty()
+                ShopSyncRecoveryTestHooks.phase("replace")
+                BUSINESS_DELETE_ORDER.filterNot { it in retainedBusinessTables }
+                    .forEach { mainSql.execSQL("DELETE FROM `$it`") }
+                BUSINESS_COPY_ORDER.forEach { spec ->
+                    if (spec.table !in retainedBusinessTables) {
+                        if (overlay != null) overlay.copyRemoteTable(spec.table) else copyTable(stageSql, mainSql, spec)
+                    }
+                    ShopSyncRecoveryTestHooks.afterActiveTableCopied?.invoke(spec.table)
                 }
-                ShopSyncRecoveryTestHooks.afterActiveTableCopied?.invoke(spec.table)
+                ShopSyncRecoveryTestHooks.phase("restore")
+                if (overlay != null) overlay.restorePending()
+                else {
+                    mainSql.execSQL("DELETE FROM `pending_catalog_tombstones`")
+                    mainSql.execSQL("DELETE FROM `sync_event_outbox`")
+                }
+                ShopSyncRecoveryTestHooks.phase("manifest")
+                advancedEqualManifest = sameScope && advanceEqualRecoveryManifestGeneration(
+                    mainSql, previousResolutionBaseline?.generationId, runId)
             }
-            if (overlay != null) overlay.restorePending()
-            else {
-                mainSql.execSQL("DELETE FROM `pending_catalog_tombstones`")
-                mainSql.execSQL("DELETE FROM `sync_event_outbox`")
-            }
-            val advancedEqualManifest = sameScope && advanceEqualRecoveryManifestGeneration(
-                mainSql, previousResolutionBaseline?.generationId, runId)
+            ShopSyncRecoveryTestHooks.phase("metadata")
             mainSql.execSQL("DELETE FROM `sync_event_apply_status`")
             mainSql.execSQL("DELETE FROM `sync_event_watermarks`")
             mainSql.execSQL("DELETE FROM `business_data_scope_binding`")
             mainSql.execSQL("DELETE FROM `sync_recovery_baseline`")
-            if (!advancedEqualManifest) mainSql.execSQL("DELETE FROM `sync_recovery_manifest`")
-            if (sameScope) {
-                for (spec in listOf(BASELINE_TABLE, MANIFEST_TABLE)) {
-                    if (spec == MANIFEST_TABLE && advancedEqualManifest) continue
-                    val quoted = spec.columns.joinToString(",") { "`$it`" }
-                    mainSql.execSQL("INSERT INTO `${spec.table}` ($quoted) SELECT $quoted FROM temp.`mc_recovery_source_${spec.table}`")
-                }
+            if (retain) {
+                activeDb.syncRecoveryBaselineDao().upsert(checkNotNull(prepared).next)
             } else {
-                copyTable(stageSql, mainSql, BASELINE_TABLE)
-                copyTable(stageSql, mainSql, MANIFEST_TABLE)
+                if (!advancedEqualManifest) mainSql.execSQL("DELETE FROM `sync_recovery_manifest`")
+                if (sameScope) {
+                    for (spec in listOf(BASELINE_TABLE, MANIFEST_TABLE)) {
+                        if (spec == MANIFEST_TABLE && advancedEqualManifest) continue
+                        val quoted = spec.columns.joinToString(",") { "`$it`" }
+                        mainSql.execSQL("INSERT INTO `${spec.table}` ($quoted) SELECT $quoted FROM temp.`mc_recovery_source_${spec.table}`")
+                    }
+                } else {
+                    copyTable(stageSql, mainSql, BASELINE_TABLE)
+                    copyTable(stageSql, mainSql, MANIFEST_TABLE)
+                }
             }
             ShopSyncRecoveryTestHooks.beforeActivationMetadata?.invoke()
             activeDb.businessDataScopeBindingDao().upsert(
@@ -1952,18 +2010,21 @@ internal class ShopSyncRecoveryCoordinator(
                     nextRetryAtMs = null
                 )
             )
-            mainSql.query("PRAGMA foreign_key_check").use { cursor ->
-                if (cursor.moveToFirst()) {
-                    throw ShopSyncContractException("recovery_activation_foreign_key_violation")
+            if (!retain) {
+                ShopSyncRecoveryTestHooks.phase("foreign_keys")
+                mainSql.query("PRAGMA foreign_key_check").use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        throw ShopSyncContractException("recovery_activation_foreign_key_violation")
+                    }
                 }
-            }
-            (if (sameScope) listOf(BASELINE_TABLE, MANIFEST_TABLE) else
-                BUSINESS_COPY_ORDER + BASELINE_TABLE + MANIFEST_TABLE).forEach { spec ->
-                val sourceCount = if (sameScope) mainSql.query("SELECT COUNT(*) FROM temp.`mc_recovery_source_${spec.table}`").use { c ->
-                    c.moveToFirst(); c.getLong(0)
-                } else queryCount(stageSql, spec.table)
-                if (queryCount(mainSql, spec.table) != sourceCount) {
-                    throw ShopSyncContractException("recovery_activation_count_mismatch_${spec.table}")
+                (if (sameScope) listOf(BASELINE_TABLE, MANIFEST_TABLE) else
+                    BUSINESS_COPY_ORDER + BASELINE_TABLE + MANIFEST_TABLE).forEach { spec ->
+                    val sourceCount = if (sameScope) mainSql.query("SELECT COUNT(*) FROM temp.`mc_recovery_source_${spec.table}`").use { c ->
+                        c.moveToFirst(); c.getLong(0)
+                    } else queryCount(stageSql, spec.table)
+                    if (queryCount(mainSql, spec.table) != sourceCount) {
+                        throw ShopSyncContractException("recovery_activation_count_mismatch_${spec.table}")
+                    }
                 }
             }
             val deviceAfter = activeDb.syncEventDeviceStateDao().get()
@@ -1973,13 +2034,18 @@ internal class ShopSyncRecoveryCoordinator(
             if (!leaseStillValid(accountId, shopId, deviceId)) {
                 throw ShopSyncContractException("recovery_lease_invalid_before_commit")
             }
+            ShopSyncRecoveryTestHooks.phase("intent")
             overlay?.verifyPreservedIntent()
-            if (sameScope) appendBusinessResolutionTransfer(activeDb, accountId, previousResolutionBaseline, preservedResolutionEntries)
+            if (sameScope && !retain) appendBusinessResolutionTransfer(activeDb, accountId, previousResolutionBaseline, preservedResolutionEntries)
             overlay?.close()
+            ShopSyncRecoveryTestHooks.phase("drop")
             sourceTables.asReversed().forEach { mainSql.execSQL("DROP TABLE `$it`") }
+            ShopSyncRecoveryTestHooks.phase("commit")
+            retain
         }
         } finally {
             if (writerObserved) ShopSyncRecoveryTestHooks.observeTiming(writerObserver, "released")
+            ShopSyncRecoveryTestHooks.phase("returned")
         }
     }
 
@@ -4081,7 +4147,7 @@ private data class PhysicalRecoveryRow(
     val acknowledgedRevision: Long? = null
 )
 
-private data class RecoveryTableSpec(val table: String, val columns: List<String>)
+internal data class RecoveryTableSpec(val table: String, val columns: List<String>)
 
 private val BUSINESS_DELETE_ORDER = listOf(
     "product_price_remote_refs",
@@ -4096,7 +4162,7 @@ private val BUSINESS_DELETE_ORDER = listOf(
     "history_entries"
 )
 
-private val BUSINESS_COPY_ORDER = listOf(
+internal val BUSINESS_COPY_ORDER = listOf(
     RecoveryTableSpec("suppliers", listOf("id", "name")),
     RecoveryTableSpec("categories", listOf("id", "name")),
     RecoveryTableSpec(
@@ -4160,7 +4226,7 @@ private val BASELINE_TABLE = RecoveryTableSpec(
     )
 )
 
-private val MANIFEST_TABLE = RecoveryTableSpec(
+internal val MANIFEST_TABLE = RecoveryTableSpec(
     "sync_recovery_manifest",
     listOf(
         "generationId", "domain", "remoteId", "active", "idLine", "versionLine",

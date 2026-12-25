@@ -33,8 +33,10 @@ internal class SameScopeRecoveryOverlay(
         prepareOwnedWriteProofs()
         for (d in domains) {
             temp("old_${d.refs}", "SELECT * FROM `${d.refs}`")
+            if (ShopSyncRecoveryTestHooks.activationPhaseTiming != null) ShopSyncRecoveryTestHooks.phase("refs_${d.table}")
             sql.execSQL("CREATE UNIQUE INDEX mc_old_${d.refs}_foreign ON mc_old_${d.refs}(${d.foreign})")
             sql.execSQL("CREATE UNIQUE INDEX mc_old_${d.refs}_remote ON mc_old_${d.refs}(remoteId)")
+            if (ShopSyncRecoveryTestHooks.activationPhaseTiming != null) ShopSyncRecoveryTestHooks.phase("refs_done_${d.table}")
             val rawDirty = if (d.table == "product_prices") "r.id IS NULL" else
                 "r.id IS NULL OR r.lastRemoteAppliedAt IS NULL OR r.localChangeRevision<>r.lastSyncedLocalRevision" +
                     if (d.table == "history_entries") " OR p.syncStatus<>'SYNCED_SUCCESSFULLY'" else ""
@@ -49,8 +51,10 @@ internal class SameScopeRecoveryOverlay(
             val ownPriceJoin=if(d.table=="product_prices") " LEFT JOIN mc_owned_price_mapping a ON a.sourceId=s.id" else ""
             val target=if(d.table=="product_prices") "COALESCE(o.${d.foreign},a.targetId,s.${d.key}+$maximum)" else "COALESCE(o.${d.foreign},s.${d.key}+$maximum)"
             temp("map_${d.table}", "SELECT s.${d.key} sourceId, $target targetId FROM temp.`mc_recovery_source_${d.table}` s JOIN temp.`mc_recovery_source_${d.refs}` r ON r.${d.foreign}=s.${d.key} LEFT JOIN mc_old_${d.refs} o ON o.remoteId=r.remoteId$ownPriceJoin")
+            if (ShopSyncRecoveryTestHooks.activationPhaseTiming != null) ShopSyncRecoveryTestHooks.phase("map_${d.table}")
             sql.execSQL("CREATE UNIQUE INDEX mc_map_${d.table}_source ON mc_map_${d.table}(sourceId)")
             sql.execSQL("CREATE UNIQUE INDEX mc_map_${d.table}_target ON mc_map_${d.table}(targetId)")
+            if (ShopSyncRecoveryTestHooks.activationPhaseTiming != null) ShopSyncRecoveryTestHooks.phase("map_done_${d.table}")
             // A pending edit based on an older, changed or deleted remote body requires explicit reconciliation.
             // Keep the old store and its original intent rather than silently overwriting either side.
             val ownHistory=if(d.table=="history_entries") """
@@ -326,8 +330,11 @@ internal class SameScopeRecoveryOverlay(
             }
             if (hasRow("SELECT 1 FROM (${mapped.select}) n WHERE NOT EXISTS(" +
                     "SELECT 1 FROM `${domain.table}` a WHERE a.`${domain.key}`=n.`${domain.key}` AND $equal) LIMIT 1") ||
-                hasRow("SELECT 1 FROM `${domain.table}` a WHERE NOT EXISTS(" +
-                    "SELECT 1 FROM (${mapped.select}) n WHERE n.`${domain.key}`=a.`${domain.key}`) LIMIT 1")) {
+                // In the reverse direction, prove set inclusion on the same
+                // integer keys. The correlated NOT EXISTS could scan the entire
+                // unindexed temporary source again for every live price.
+                hasRow("SELECT `${domain.key}` FROM `${domain.table}` " +
+                    "EXCEPT SELECT n.`${domain.key}` FROM (${mapped.select}) n LIMIT 1")) {
                 return emptySet()
             }
         }

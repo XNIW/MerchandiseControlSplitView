@@ -1114,6 +1114,22 @@ class MerchandiseControlApplicationTest {
     }
 
     @Test
+    fun `146 only a transient linked shops failure retains the foreground retry owner`() {
+        val auth = AuthState.SignedIn("13900000-0000-4000-8000-000000000001", null)
+        val ready = ShopContext.legacy(auth.userId)
+        val failed = ready.copy(syncAllowed = false)
+        assertEquals(auth.userId, recoverableShopOwner(auth, failed, true))
+        assertEquals(auth.userId, recoverableShopOwner(auth, failed.copy(isLoading = true), true))
+        for (blocked in listOf(ready, failed.copy(ownerUserId = "other"),
+                failed.copy(localAccessAllowed = false), ShopContext.blocked(auth.userId, "denied"))) {
+            assertEquals(null, recoverableShopOwner(auth, blocked, true))
+        }
+        assertEquals(null, recoverableShopOwner(AuthState.SignedOut, failed, true))
+        assertEquals(null, recoverableShopOwner(auth, failed, false))
+        assertEquals(null, recoverableShopOwner(auth, failed, null))
+    }
+
+    @Test
     fun `139 shop context retries only for signed-in online recoverable state`() {
         val signedIn = AuthState.SignedIn(
             userId = "13900000-0000-4000-8000-000000000001",

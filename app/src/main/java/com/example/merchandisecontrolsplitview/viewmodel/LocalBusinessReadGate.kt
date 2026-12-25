@@ -106,6 +106,32 @@ internal class LocalBusinessReadGate private constructor(
         }
     }
 
+    /** A local insert can commit while CHECKING is promoted to READY. The writer
+     * flight and both local epochs survive that promotion, unlike the cloud state.
+     * Keep admission strict and allow only the committed row to be presented. */
+    fun canShowManualInsert(expected: LocalBusinessReadSnapshot): Boolean {
+        val current = readSnapshot()
+        if (current == expected) return expected.allowed && expected.state?.localWritesAllowed != false
+        val old = expected.state ?: return false
+        val next = current.state ?: return false
+        return old.status == Task126BusinessDataScopeStatus.CHECKING &&
+            next.status == Task126BusinessDataScopeStatus.READY &&
+            expected.key != null && expected.key == current.key &&
+            expected.allowed && current.allowed && old.localWritesAllowed && next.localWritesAllowed &&
+            old.boundScope != null && old.boundScope == next.boundScope &&
+            expected.stamp != null && expected.stamp == current.stamp &&
+            expected.writeStamp != null && expected.writeStamp == current.writeStamp
+    }
+
+    suspend fun runManualInsert(expected: LocalBusinessReadSnapshot, block: suspend () -> Long): Long? {
+        if (!isWriteCurrent(expected)) return null
+        val insert: suspend () -> Long? = {
+            if (!isWriteCurrent(expected)) null
+            else block().takeIf { canShowManualInsert(expected) }
+        }
+        return if (scopeGuard != null) scopeGuard.withLocalBusinessDataScopeFlight(insert) else insert()
+    }
+
     /** Existing one-shot callbacks retain their writer flight and require write capability. */
     suspend fun <T> runIfCurrent(expected: LocalBusinessReadSnapshot, block: suspend () -> T): T? {
         if (!isWriteCurrent(expected)) return null

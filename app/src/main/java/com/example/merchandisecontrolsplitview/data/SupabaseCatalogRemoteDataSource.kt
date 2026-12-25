@@ -4,6 +4,9 @@ import com.example.merchandisecontrolsplitview.BuildConfig
 import io.github.jan.supabase.SupabaseClient
 import io.github.jan.supabase.postgrest.Postgrest
 import io.github.jan.supabase.postgrest.postgrest
+import io.github.jan.supabase.postgrest.rpc
+import kotlinx.serialization.json.put
+import kotlinx.serialization.json.JsonObject
 import io.github.jan.supabase.postgrest.query.Order
 import io.github.jan.supabase.postgrest.query.Columns
 import io.github.jan.supabase.postgrest.query.filter.FilterOperator
@@ -15,6 +18,7 @@ import io.github.jan.supabase.postgrest.query.filter.FilterOperator
 class SupabaseCatalogRemoteDataSource(
     private val client: SupabaseClient?,
 ) : CatalogRemoteDataSource {
+    override val requiresProductReceipts: Boolean get() = true
 
     override val isConfigured: Boolean get() = client != null
 
@@ -46,74 +50,49 @@ class SupabaseCatalogRemoteDataSource(
     override suspend fun upsertProducts(rows: List<InventoryProductRow>): Result<Unit> =
         runCatching {
             if (rows.isEmpty()) return@runCatching
-            requireClient().postgrest["inventory_products"].upsert(rows) {
-                onConflict = "id"
-            }
+            // This leg accepts new IDs only. An existing row always needs
+            // its original version. Even a duplicate create must not replace it.
+            requireClient().postgrest["inventory_products"].insert(rows)
         }
 
     override suspend fun upsertProducts(rows: List<InventoryProductRow>, shopId: String?): Result<Unit> =
         upsertProducts(rows.map { it.copy(shopId = shopId) })
 
-    override suspend fun patchProduct(
-        id: String,
-        ownerUserId: String,
-        patch: InventoryProductPatch
-    ): Result<Unit> =
-        runCatching {
-            if (patch.isEmpty) return@runCatching
-            requireClient().postgrest["inventory_products"].update(
-                update = {
-                    if (patch.includes("barcode")) set("barcode", patch.barcode)
-                    if (patch.includes("itemnumber")) set("item_number", patch.itemNumber)
-                    if (patch.includes("productname")) set("product_name", patch.productName)
-                    if (patch.includes("secondproductname")) set("second_product_name", patch.secondProductName)
-                    if (patch.includes("purchaseprice")) set("purchase_price", patch.purchasePrice)
-                    if (patch.includes("retailprice")) set("retail_price", patch.retailPrice)
-                    if (patch.includes("supplier")) set("supplier_id", patch.supplierId)
-                    if (patch.includes("category")) set("category_id", patch.categoryId)
-                    if (patch.includes("stockquantity")) set("stock_quantity", patch.stockQuantity)
-                    if (patch.includes("tombstone")) set("deleted_at", patch.deletedAt)
-                },
-                request = {
-                    filter {
-                        eq("id", id)
-                        eq("owner_user_id", ownerUserId)
-                    }
-                }
-            )
+    override suspend fun additionalPrices(
+        shop: String, product: String, device: String, before: Long?
+    ): Result<List<AdditionalPrice>> = runCatching {
+        val params = kotlinx.serialization.json.buildJsonObject {
+            put("p_shop", shop)
+            put("p_product", product)
+            put("p_device", device)
+            put("p_only_extra", true)
+            if (before != null) put("p_before", before)
         }
+        requireClient().postgrest.rpc("mobile_catalog_applied_prices_v1", params).decodeList<AdditionalPrice>()
+    }
 
-    override suspend fun patchProduct(
-        id: String,
-        ownerUserId: String,
-        shopId: String?,
-        patch: InventoryProductPatch
-    ): Result<Unit> =
-        runCatching {
-            if (patch.isEmpty) return@runCatching
-            requireClient().postgrest["inventory_products"].update(
-                update = {
-                    if (patch.includes("barcode")) set("barcode", patch.barcode)
-                    if (patch.includes("itemnumber")) set("item_number", patch.itemNumber)
-                    if (patch.includes("productname")) set("product_name", patch.productName)
-                    if (patch.includes("secondproductname")) set("second_product_name", patch.secondProductName)
-                    if (patch.includes("purchaseprice")) set("purchase_price", patch.purchasePrice)
-                    if (patch.includes("retailprice")) set("retail_price", patch.retailPrice)
-                    if (patch.includes("supplier")) set("supplier_id", patch.supplierId)
-                    if (patch.includes("category")) set("category_id", patch.categoryId)
-                    if (patch.includes("stockquantity")) set("stock_quantity", patch.stockQuantity)
-                    if (patch.includes("tombstone")) set("deleted_at", patch.deletedAt)
-                },
-                request = {
-                    filter {
-                        eq("id", id)
-                        if (shopId.isNullOrBlank()) {
-                            eq("owner_user_id", ownerUserId)
-                        }
-                    }
-                }
-            )
+    // No unconditional product PATCH on a network adapter. Legacy
+    // attempts lacking an expected version must stay local for review.
+    override suspend fun applyProductWithReceipt(
+        id: String, owner: String, shop: String, device: String,
+        operation: CatalogProductOperation, expected: String, patch: InventoryProductPatch
+    ): Result<CatalogProductResult> = runCatching {
+        val frozen = patch.copy(changedFields = patch.changedFields.toSet())
+        val request = CatalogProductRequest(id, owner, shop, device, operation, expected, frozen)
+        val parameters = request.parameters()
+        val postgrest = requireClient().postgrest
+        val probe = JsonObject(parameters.filterKeys { it == "p_shop" || it == "p_device" })
+        check(postgrest.rpc("mobile_catalog_product_contract_v1", probe).decodeAs<Boolean>()) {
+            "catalog_contract_unavailable"
         }
+        val result = postgrest.rpc("mobile_catalog_apply_product_v1", parameters)
+            .decodeAs<JsonObject>()
+        request.validate(result).also { response ->
+            if (response is CatalogProductResult.Applied) {
+                require(conditionalValuesMatch(frozen, response.product)) { "catalog_receipt_values_mismatch" }
+            }
+        }
+    }
 
     override suspend fun patchProductConditionally(
         id: String,

@@ -116,6 +116,7 @@ class MobileSyncPerformanceTest {
             println("T20_NATIVE_SAMPLE $row")
         }
         val times = mutableListOf<Double>()
+        val sliceTimes = mutableListOf<Double>()
         var index = 0
         try {
             fixture.seedViaRecovery()
@@ -155,6 +156,10 @@ class MobileSyncPerformanceTest {
                         check(elapsed <= 300.0) { "Writer unavailable max exceeded: $elapsed ms" }
                         failureGate = "performance_p95_fixed30"
                         check(times.count { it > 100.0 } < 2) { "Fixed 30-sample p95 cannot pass: two samples exceed 100 ms" }
+                        failureGate = "preparation_and_cleanup_writer"
+                        sliceTimes += timing.maxSliceMs()
+                        check(sliceTimes.last() <= 300.0)
+                        check(sliceTimes.count { it > 100.0 } < 2)
                     }
                 } catch (error: Throwable) { failure = error } finally {
                     if (failure != null) {
@@ -192,6 +197,7 @@ class MobileSyncPerformanceTest {
             throw failure
         } finally {
             ShopSyncRecoveryTestHooks.activationWriterTiming = null
+            ShopSyncRecoveryTestHooks.activationPhaseTiming = null
             ShopSyncRecoveryTestHooks.activationBoundaryTiming = null
             ShopSyncRecoveryTestHooks.activationTransitionTiming = null
             fixture.stopHeldRecovery(); db.close()
@@ -338,6 +344,16 @@ class MobileSyncPerformanceTest {
 /** Bounded primitive event buffer: callbacks copy only codes/timestamps; pairing happens after await. */
 internal class T20ActivationTimingCapture {
     private val lock = Any()
+    fun maxSliceMs(): Double = synchronized(lock) {
+        check(sliceStart == null)
+        sliceMaxNs / 1_000_000.0
+    }
+
+    private val phases = mutableMapOf<String, Long>()
+    private var sliceStart: Long? = null
+    private var sliceMaxNs = 0L
+    private var sliceCount = 0
+    private var sliceTotalNs = 0L
     private val sources = IntArray(64)
     private val events = IntArray(64)
     private val nanos = LongArray(64)
@@ -346,6 +362,25 @@ internal class T20ActivationTimingCapture {
     private var invalidEvent = false
 
     fun install() {
+        ShopSyncRecoveryTestHooks.activationPhaseTiming = { phase, ns ->
+            synchronized(lock) {
+                when (phase) {
+                    "slice_start" -> {
+                        check(sliceStart == null)
+                        sliceStart = ns
+                    }
+                    "slice_end" -> {
+                        val elapsed = ns - checkNotNull(sliceStart)
+                        check(elapsed >= 0L)
+                        sliceMaxNs = maxOf(sliceMaxNs, elapsed)
+                        sliceTotalNs += elapsed
+                        sliceCount++
+                        sliceStart = null
+                    }
+                    else -> phases[phase] = ns
+                }
+            }
+        }
         ShopSyncRecoveryTestHooks.activationTransitionTiming = { event, ns -> record(0, event, ns) }
         ShopSyncRecoveryTestHooks.activationBoundaryTiming = { event, ns -> record(1, event, ns) }
         ShopSyncRecoveryTestHooks.activationWriterTiming = { event, ns -> record(2, event, ns) }
@@ -457,6 +492,15 @@ internal class T20ActivationTimingCapture {
                     else -> "unknown"
                 })
             } }))
+            synchronized(lock) {
+                put("preparation_and_cleanup_writer_slices", sliceCount)
+                put("max_slice_ns", sliceMaxNs)
+                put("total_slice_ns", sliceTotalNs)
+                put("incomplete_slice", sliceStart != null)
+            }
+            put("phase_ns", buildJsonObject {
+                synchronized(lock) { phases.forEach { (key, value) -> put(key, value) } }
+            })
             put("intervals", JsonArray(spans.map { it.json() }))
             put("selected_room_ordinal", room?.ordinal?.let(::JsonPrimitive) ?: JsonNull)
             put("selected_boundary_ordinal", boundary?.ordinal?.let(::JsonPrimitive) ?: JsonNull)

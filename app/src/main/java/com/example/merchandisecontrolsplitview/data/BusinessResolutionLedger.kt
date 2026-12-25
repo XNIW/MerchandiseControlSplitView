@@ -252,15 +252,23 @@ internal object BusinessResolutionLedger {
         Snapshot(emptyList(), "business_resolution_invalid", scope, emptyMap(), emptyList(), emptyMap())
     }
 
-    /** Typed response attribution is the caller's responsibility. Call only after its first atomic dispatch. */
+    /** A durable stale receipt covers the original operation, including after a lost reply.
+     * A SQL rejection or zero-row PATCH only covers its own dispatch. */
     fun encodeNoCommitProof(stampedEntry: SyncEventOutboxEntry, sqlState: String? = null,
-        conditionalZero: Boolean = false): String {
+        conditionalZero: Boolean = false, receipted: Boolean = false): String {
         val attempt = readAttempt(stampedEntry)
-        require(stampedEntry.attemptCount == 1 && stampedEntry.lastAttemptAtMs != null &&
-            stampedEntry.lastErrorType == null) { "business_write_prior_dispatch_uncertain" }
-        require(if (conditionalZero) sqlState == null && attempt.version == 2 && attempt.payload.kind == "PATCH_CONDITIONAL"
+        require(stampedEntry.lastAttemptAtMs != null)
+        if (receipted) {
+            require(!conditionalZero && sqlState == null && stampedEntry.attemptCount > 0 &&
+                attempt.payload.operation != null && attempt.payload.kind == "PATCH_CONDITIONAL")
+        } else {
+            require(stampedEntry.attemptCount == 1 && stampedEntry.lastErrorType == null) {
+                "business_write_prior_dispatch_uncertain"
+            }
+        }
+        require(if (receipted) true else if (conditionalZero) sqlState == null && attempt.version == 2 && attempt.payload.kind == "PATCH_CONDITIONAL"
             else sqlState in setOf("23503", "23505"))
-        return json.encodeToString(BusinessWriteNoCommitProof(kind = if (conditionalZero) "conditional_zero" else "atomic_rejection",
+        return json.encodeToString(BusinessWriteNoCommitProof(kind = if (receipted) "receipt_stale" else if (conditionalZero) "conditional_zero" else "atomic_rejection",
             operationKey = stampedEntry.clientEventId, rawAttemptSha256 = hash(stampedEntry.metadataJson),
             dispatchCount = stampedEntry.attemptCount, dispatchedAtMs = requireNotNull(stampedEntry.lastAttemptAtMs), sqlState = sqlState))
     }
@@ -271,7 +279,7 @@ internal object BusinessResolutionLedger {
         val proof = json.decodeFromString<BusinessWriteNoCommitProof>(raw)
         require(json.encodeToString(proof) == raw && proof.version == 1)
         val regenerated = encodeNoCommitProof(entry.copy(lastErrorType = null), proof.sqlState,
-            conditionalZero = proof.kind == "conditional_zero")
+            conditionalZero = proof.kind == "conditional_zero", receipted = proof.kind == "receipt_stale")
         require(regenerated == raw)
         true
     }.getOrDefault(false)

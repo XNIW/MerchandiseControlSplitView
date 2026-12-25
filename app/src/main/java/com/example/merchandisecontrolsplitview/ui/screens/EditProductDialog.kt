@@ -207,8 +207,7 @@ internal fun EditProductDialog(
     var showSecondNameField by rememberSaveable(sessionId) { mutableStateOf(!product.secondProductName.isNullOrBlank()) }
     var showItemNumberField by rememberSaveable(sessionId) { mutableStateOf(!product.itemNumber.isNullOrBlank()) }
 
-    val purchaseSeries by viewModel.getPriceSeries(product.id, "PURCHASE").collectAsState(emptyList())
-    val retailSeries by viewModel.getPriceSeries(product.id, "RETAIL").collectAsState(emptyList())
+    val (purchaseSeries, retailSeries) = rememberPriceSeries(viewModel, product.id, enablePriceHistory)
 
     val lastPurchase = purchaseSeries.getOrNull(0)?.price
     val prevPurchase = purchaseSeries.getOrNull(1)?.price

@@ -142,6 +142,158 @@ class PersistedCatalogConflictRepositoryTest {
         assertNull(reader.remoteRow?.deletedAt)
     }
 
+    private fun useReceiptedStore() {
+        repository = DefaultInventoryRepository(db, tracker, reader, catalogTransport = { backend })
+    }
+
+    @Test
+    fun lostReceiptReplaysSameOperationAfterRoomReopenAndDoesNotOverwriteColleague() = runTest {
+        recoverCurrentRemoteSnapshot()
+        useReceiptedStore()
+        val base = product()
+        val history = db.productPriceDao().countAll()
+        repository.updateProductFromEditor(base, base.copy(retailPrice = 1950.0, stockQuantity = 4.125))
+        assertEquals(history, db.productPriceDao().countAll())
+        backend.loseReceipt = true
+        assertTrue(push().isFailure)
+        val attempt = writes().single()
+        val committed = requireNotNull(reader.remoteRow)
+        assertEquals(1950.0, committed.retailPrice)
+        assertEquals(4.125, committed.stockQuantity)
+        assertEquals(1, backend.conditionalMutations)
+        backend.peerChange { it.copy(retailPrice = 2075.0) }
+        val newer = reader.remoteRow
+        reopen()
+        useReceiptedStore()
+        assertEquals(attempt, writes().single())
+        backend.loseReceipt = false
+        push().getOrThrow()
+        assertEquals(newer, reader.remoteRow)
+        assertEquals(1, backend.conditionalMutations)
+        assertEquals(2, backend.deliveries.size)
+        assertEquals(backend.deliveries.first(), backend.deliveries.last())
+        assertTrue(writes().isEmpty())
+        assertEquals(ref().localChangeRevision, ref().lastSyncedLocalRevision)
+        reopen()
+        assertTrue(writes().isEmpty())
+    }
+
+    @Test
+    fun proposalIsRetainedByDecisionWithoutIndependentAppliedChild() = runTest {
+        recoverCurrentRemoteSnapshot()
+        useReceiptedStore()
+        val base = product()
+        val history = db.productPriceDao().countAll()
+        repository.updateProductFromEditor(base, base.copy(retailPrice = 1850.0))
+        backend.peerChange { it.copy(retailPrice = 1650.0) }
+        push()
+        assertTrue(BusinessResolutionLedger.hasNoCommitProof(writes().single()))
+        reopen()
+        useReceiptedStore()
+        val review = prepare()
+        assertTrue(review.blockingReason, review.canResolve)
+        assertTrue(repository.resolvePersistedCatalogConflict(review, PersistedCatalogConflictChoice.AdoptRemote)
+            is PersistedCatalogConflictResult.Resolved)
+        reopen()
+        assertEquals(1650.0, product().retailPrice)
+        assertEquals(1850.0, decisions().single().decision!!.originalDesired.retailPrice)
+        assertEquals(history, db.productPriceDao().countAll())
+        assertEquals(0, backend.conditionalMutations)
+    }
+
+    @Test
+    fun mobileImportOfExistingProductUsesItsVersionAndDoesNotPublishASecondPrice() = runTest {
+        recoverCurrentRemoteSnapshot()
+        useReceiptedStore()
+        val base = product()
+        val initialHistory = db.productPriceDao().countAll()
+        val before = backend.bulkCalls.toList()
+        val result = repository.applyImport(ImportApplyRequest(emptyList(), listOf(
+            ProductUpdate(base, base.copy(retailPrice = 1810.0), listOf(2)))))
+        assertEquals(ImportApplyResult.Success, result)
+        assertEquals("retailprice", ref().localChangedFields)
+        assertEquals(initialHistory, db.productPriceDao().countAll())
+        push().getOrThrow()
+        assertEquals(before, backend.bulkCalls)
+        assertEquals(1, backend.deliveries.size)
+        assertEquals(1810.0, reader.remoteRow?.retailPrice)
+        assertEquals(1, backend.conditionalMutations)
+        assertTrue(writes().isEmpty())
+    }
+
+    @Test
+    fun staleMobileImportCannotOverwriteANewerLocalEdit() = runTest {
+        recoverCurrentRemoteSnapshot()
+        useReceiptedStore()
+        val base = product()
+        repository.updateProductFromEditor(base, base.copy(retailPrice = 1770.0))
+        val current = product()
+        val attempt = entries()
+        val result = repository.applyImport(ImportApplyRequest(emptyList(), listOf(
+            ProductUpdate(base, base.copy(productName = "Older sheet"), listOf(2)))))
+        assertTrue(result is ImportApplyResult.Failure)
+        assertEquals(current, product())
+        assertEquals(attempt, entries())
+        assertTrue(backend.deliveries.isEmpty())
+    }
+
+    @Test
+    fun mobileReceiptReturningAcrossShopAbaCannotConfirmUnderAnExpiredLease() = runTest {
+        recoverCurrentRemoteSnapshot()
+        useReceiptedStore()
+        val base = product()
+        repository.updateProductFromEditor(base, base.copy(retailPrice = 1910.0))
+        val current = tracker.businessDataScopeState.value
+        val other = task126ActiveOwnerStoreScope(RESOLUTION_OWNER,
+            shop.copy(shopId = "14400000-0000-4000-8000-000000000209"))
+        backend.onReceipt = {
+            tracker.updateBusinessDataScopeState(current.copy(boundScope = other, localAccessScope = other))
+            tracker.updateBusinessDataScopeState(current)
+        }
+        assertTrue(runCatching { push().getOrThrow() }.isFailure)
+        assertEquals(1, backend.conditionalMutations)
+        assertEquals(1, backend.deliveries.size)
+        assertEquals(1, writes().size)
+        assertTrue(ref().localChangeRevision > ref().lastSyncedLocalRevision)
+        backend.onReceipt = null
+        reopen()
+        useReceiptedStore()
+        push().getOrThrow()
+        assertEquals(2, backend.deliveries.size)
+        assertEquals(backend.deliveries.first(), backend.deliveries.last())
+        assertEquals(1, backend.conditionalMutations)
+        assertTrue(writes().isEmpty())
+    }
+
+    @Test
+    fun mobileExistingProductCannotBeSentWithMissingShop() = runTest {
+        recoverCurrentRemoteSnapshot()
+        useReceiptedStore()
+        val base = product()
+        repository.updateProductFromEditor(base, base.copy(retailPrice = 1930.0))
+        val before = backend.bulkCalls.toList()
+        assertTrue(runCatching {
+            tracker.withBusinessDataScopeFlight(RESOLUTION_OWNER, shop) {
+                repository.pushDirtyCatalogDeltaToRemote(backend, prices, RESOLUTION_OWNER,
+                    CatalogSyncProgressReporter {}, null).getOrThrow()
+            }
+        }.isFailure)
+        assertTrue(backend.calls.isEmpty() && backend.deliveries.isEmpty() && backend.bulkCalls == before)
+        assertTrue(ref().localChangeRevision > ref().lastSyncedLocalRevision)
+    }
+
+    @Test
+    fun activeMobileStoreNeverSendsUnversionedUpdate() = runTest {
+        useReceiptedStore()
+        val base = product()
+        assertNull(ref().remoteUpdatedAt)
+        val before = backend.bulkCalls.toList()
+        repository.updateProductFromEditor(base, base.copy(productName = "Needs revision"))
+        assertTrue(push().isFailure)
+        assertTrue(backend.calls.isEmpty() && backend.bulkCalls == before && backend.deliveries.isEmpty())
+        assertTrue(ref().localChangeRevision > ref().lastSyncedLocalRevision)
+    }
+
     @Test
     fun rejectedPriceRemainsOneLogicalAttemptAcrossRestart() = runTest {
         recoverCurrentRemoteSnapshot()
@@ -810,6 +962,25 @@ private enum class ResolutionTransportMode { Accept, RejectWithoutCommit, Commit
 private class ResolutionCatalogTransport(private val reader: ResolutionQualifiedReader) : CatalogRemoteDataSource {
     override val isConfigured = true
     var mode = ResolutionTransportMode.Accept
+    var onReceipt: (() -> Unit)? = null
+    var loseReceipt = false
+    val deliveries = mutableListOf<CatalogProductOperation>()
+    private val receipts = mutableMapOf<String, CatalogProductResult>()
+    override suspend fun applyProductWithReceipt(
+        id: String, owner: String, shop: String, device: String,
+        operation: CatalogProductOperation, expected: String, patch: InventoryProductPatch
+    ): Result<CatalogProductResult> {
+        check(device == RESOLUTION_DEVICE)
+        deliveries += operation
+        val result = receipts[operation.id] ?: run {
+            val rows = patchProductConditionally(id, owner, shop, patch, expected, null).getOrThrow()
+            val ack = rows.singleOrNull()?.let { CatalogProductResult.Applied(it) } ?: CatalogProductResult.Stale
+            receipts[operation.id] = ack
+            ack
+        }
+        onReceipt?.invoke()
+        return if (loseReceipt) Result.failure(IOException("receipt lost after commit")) else Result.success(result)
+    }
     var failOrdinaryTransport = false
     val calls = mutableListOf<InventoryProductPatch>()
     val conditionalIds = mutableListOf<String>()
@@ -835,7 +1006,9 @@ private class ResolutionCatalogTransport(private val reader: ResolutionQualified
         calls += patch
         if (failOrdinaryTransport) return Result.failure(IOException("controlled ordinary request failed before mutation"))
         if (mode == ResolutionTransportMode.RejectWithoutCommit) return typedConstraintRejection {
-            it.patchProduct(id, ownerUserId, shopId, patch)
+            // Exercise the real typed rejection through the conditional HTTP transport.
+            it.patchProductConditionally(id, ownerUserId, shopId, patch,
+                requireNotNull(reader.remoteRows[id]?.updatedAt), null).map { Unit }
         }
         reader.remoteRows[id] = apply(requireNotNull(reader.remoteRows[id]), patch).copy(updatedAt = nextTimestamp())
         return if (mode == ResolutionTransportMode.CommitThenLoseAck) Result.failure(IOException("controlled lost response")) else Result.success(Unit)

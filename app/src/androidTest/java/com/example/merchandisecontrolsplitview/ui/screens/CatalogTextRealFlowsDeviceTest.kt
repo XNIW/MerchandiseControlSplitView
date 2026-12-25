@@ -114,6 +114,24 @@ class CatalogTextRealFlowsDeviceTest {
     }
 
     @Test
+    fun manualBarcodeRequiresAnEntryAndPreservesLeadingZeros() {
+        var received: String? = null
+        composeRule.setContent {
+            MerchandiseControlTheme(darkTheme = false) {
+                ManualBarcodeDialog(onDismiss = {}, onSubmit = { received = it })
+            }
+        }
+        val confirm = composeRule.onNodeWithText(context.getString(R.string.confirm))
+        confirm.assertIsNotEnabled()
+        val field = composeRule.onNodeWithTag("inventory.manual.barcode")
+        field.performTextReplacement("   ")
+        confirm.assertIsNotEnabled()
+        field.performTextReplacement("000025020000")
+        confirm.assertIsEnabled().performClick()
+        composeRule.runOnIdle { assertEquals("000025020000", received) }
+    }
+
+    @Test
     fun manualEntryDialogBlocksInvalidNumbersAndPreservesBlankFallbackSemantics() {
         exerciseManualEntryDialog(prefill = false)
     }

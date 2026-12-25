@@ -49,6 +49,8 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.runtime.collectAsState
+import com.example.merchandisecontrolsplitview.viewmodel.DatabaseViewModel
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -876,6 +878,30 @@ private fun CatalogPickerOptionRow(
             style = MaterialTheme.typography.bodyLarge,
             color = MaterialTheme.colorScheme.onSurface
         )
+    }
+}
+
+// Keep the editor summary and the full history on the same pair of streams.
+// Recomposition or typing must not restart the remote read.
+@Composable
+internal fun rememberPriceSeries(
+    viewModel: DatabaseViewModel,
+    productId: Long,
+    showHistory: Boolean
+): Pair<List<ProductPrice>, List<ProductPrice>> = androidx.compose.runtime.key(viewModel, productId) {
+    val purchase by remember { viewModel.getPriceSeries(productId, "PURCHASE") }.collectAsState(emptyList())
+    val retail by remember { viewModel.getPriceSeries(productId, "RETAIL") }.collectAsState(emptyList())
+    val extra = if (showHistory && (purchase.isNotEmpty() || retail.isNotEmpty())) {
+        remember { viewModel.additionalPriceHistory(productId) }.collectAsState(emptyList()).value
+    } else emptyList()
+    remember(purchase, retail, extra) {
+        fun merged(base: List<ProductPrice>, type: String): List<ProductPrice> {
+            if (extra.isEmpty()) return base
+            // Extra rows arrive in descending acceptance order. Stable sort
+            // keeps them ahead of the first accepted row in the same second.
+            return (extra.filter { it.type == type } + base).sortedByDescending { it.effectiveAt }
+        }
+        merged(purchase, "PURCHASE") to merged(retail, "RETAIL")
     }
 }
 

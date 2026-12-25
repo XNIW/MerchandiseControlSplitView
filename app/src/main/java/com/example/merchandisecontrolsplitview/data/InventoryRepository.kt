@@ -16,6 +16,8 @@ import com.example.merchandisecontrolsplitview.viewmodel.DateFilter
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.buffer
 import kotlinx.coroutines.flow.combine
@@ -230,6 +232,7 @@ interface InventoryRepository {
     ): Product?
     suspend fun getLastPrice(productId: Long, type: String): Double?
     suspend fun getLastPriceBefore(productId: Long, type: String, before: String): Double?
+    fun additionalPriceHistory(productId: Long): Flow<List<ProductPrice>> = flowOf(emptyList())
     fun getPriceSeries(productId: Long, type: String): Flow<List<ProductPrice>>
     suspend fun getPreviousPricesForBarcodes(barcodes: List<String>, at: String): Map<String, Pair<Double?, Double?>>
     suspend fun getAllProductsWithDetails(): List<ProductWithDetails>
@@ -583,11 +586,17 @@ class DefaultInventoryRepository(
     private val businessDataScopeRuntimeGuard: Task126BusinessDataScopeRuntimeGuard =
         Task126UnmanagedBusinessDataScopeRuntimeGuard,
     private val shopSyncReadRemoteDataSource: ShopSyncReadRemoteDataSource? = null,
+    private val catalogTransport: (() -> CatalogRemoteDataSource)? = null,
+    private val priceCacheDirectory: java.io.File? = null,
 ) :
     InventoryRepository,
     CatalogSyncProgressRepository,
     CatalogAutoSyncRepository,
     Task126BusinessDataScopeRepository {
+
+    // A configured mobile store uses the same contract even offline. Never
+    // downgrade a saved operation when discovery or the backend is unavailable.
+    private val receiptedStore: Boolean get() = catalogTransport != null
 
     /** Internal deterministic clock seam; production keeps the existing wall clock. */
     internal var syncEventRetryNowMs: () -> Long = System::currentTimeMillis
@@ -923,19 +932,38 @@ class DefaultInventoryRepository(
         businessScopedRemoteCall {
             val p = attempt.payload
             if (p.kind == "PATCH_CONDITIONAL") {
-                remote.patchProductConditionally(requireNotNull(p.patchId), attempt.owner, attempt.shop,
-                    requireNotNull(p.patch), requireNotNull(p.expectedUpdatedAt), p.expectedDeletedAt).mapCatching { rows ->
-                    require(rows.size <= 1) { "conditional_ack_multiple_rows" }
-                    val row = rows.singleOrNull() ?: throw BusinessWriteConditionalNoMatch(
-                        readQualifiedCatalogConflictRemote(attempt.owner, requireNotNull(attempt.shop), requireNotNull(p.patchId)))
-                    BusinessWriteConfirmation.ConditionalProduct(row)
+                val id = requireNotNull(p.patchId)
+                val shop = requireNotNull(attempt.shop)
+                val patch = requireNotNull(p.patch)
+                val expected = requireNotNull(p.expectedUpdatedAt)
+                if (p.operation != null) {
+                    remote.applyProductWithReceipt(id, attempt.owner, shop, attempt.device, p.operation, expected, patch)
+                        .mapCatching { result ->
+                            when (result) {
+                                is CatalogProductResult.Applied -> BusinessWriteConfirmation.ConditionalProduct(result.product)
+                                CatalogProductResult.Stale -> throw BusinessWriteConditionalNoMatch(
+                                    readQualifiedCatalogConflictRemote(attempt.owner, shop, id), receipted = true)
+                            }
+                        }
+                } else {
+                    // Previously sealed calls have no authoritative operation key.
+                    // Retry their exact CAS only. Never infer earlier success from zero rows.
+                    remote.patchProductConditionally(id, attempt.owner, shop, patch, expected, p.expectedDeletedAt)
+                        .mapCatching { rows ->
+                            require(rows.size <= 1) { "conditional_ack_multiple_rows" }
+                            val row = rows.singleOrNull() ?: throw BusinessWriteConditionalNoMatch(
+                                readQualifiedCatalogConflictRemote(attempt.owner, shop, id))
+                            BusinessWriteConfirmation.ConditionalProduct(row)
+                        }
                 }
             } else {
                 when (p.kind) {
                     "PRODUCTS" -> remote.upsertProducts(p.products, attempt.shop)
                     "SUPPLIERS" -> remote.upsertSuppliers(p.suppliers, attempt.shop)
                     "CATEGORIES" -> remote.upsertCategories(p.categories, attempt.shop)
-                    "PATCH" -> remote.patchProduct(requireNotNull(p.patchId), attempt.owner, attempt.shop, requireNotNull(p.patch))
+                    "PATCH" -> if (receiptedStore || remote.requiresProductReceipts) {
+                        Result.failure(IllegalStateException("catalog_legacy_patch_needs_review"))
+                    } else remote.patchProduct(requireNotNull(p.patchId), attempt.owner, attempt.shop, requireNotNull(p.patch))
                     else -> Result.failure(IllegalStateException("business_write_catalog_kind_invalid"))
                 }.map { BusinessWriteConfirmation.LegacyAccepted }
             }
@@ -1260,14 +1288,19 @@ class DefaultInventoryRepository(
                     val successor = if (successorRevision != null) {
                         val ref = requireNotNull(productRemoteRefDao.getByProductId(context.productId))
                         val patch = requireNotNull(buildProductPatch(requireNotNull(desired), ref, false)) { "resolution_dependency_unqualified" }
+                        // Preserve the actual proposal instant when accepting that same
+                        // proposal on a newer version. A different value is a new intent.
+                        val saved = evidence.provenance.singleOrNull {
+                            BusinessResolutionLedger.decode(it).intent?.revision == context.conflictRevision
+                        }
+                        val proposedAt = saved?.createdAtMs?.takeIf {
+                            ("retailprice" !in delta || desired.retailPrice == evidence.local.retailPrice) &&
+                                ("purchaseprice" !in delta || desired.purchasePrice == evidence.local.purchasePrice)
+                        } ?: System.currentTimeMillis()
                         val seal = businessWriteOutbox.seal(scope.owner, scope.shop, BusinessWritePayload("PATCH_CONDITIONAL",
                             patchId = context.remoteId, patch = patch, revisions = listOf(productWriteRevision(desired, ref, scope.owner, scope.shop)),
-                            expectedUpdatedAt = remote.updatedAt, expectedDeletedAt = remote.deletedAt)).first
-                        val requestedAt = LocalDateTime.now().format(tSFMT)
-                        if ("purchaseprice" in delta) desired.purchasePrice?.let { priceDao.insertIfChanged(context.productId,
-                            "PURCHASE", it, uniquePriceEffectiveAtLocked(context.productId, "PURCHASE", requestedAt), "MANUAL") }
-                        if ("retailprice" in delta) desired.retailPrice?.let { priceDao.insertIfChanged(context.productId,
-                            "RETAIL", it, uniquePriceEffectiveAtLocked(context.productId, "RETAIL", requestedAt), "MANUAL") }
+                            expectedUpdatedAt = remote.updatedAt, expectedDeletedAt = remote.deletedAt,
+                            operation = if (receiptedStore) CatalogProductOperation.create(proposedAt) else null)).first
                         seal.clientEventId
                     } else null
                     val residualMappings = evidence.residuals.map { residual ->
@@ -1276,7 +1309,8 @@ class DefaultInventoryRepository(
                             row.secondProductName, row.purchasePrice, row.retailPrice, row.supplierId, row.categoryId, row.stockQuantity)
                         val seal = businessWriteOutbox.seal(scope.owner, scope.shop, BusinessWritePayload("PATCH_CONDITIONAL",
                             patchId = row.id, patch = patch, revisions = listOf(residual.revision),
-                            expectedUpdatedAt = requireNotNull(residual.remote.row?.updatedAt), expectedDeletedAt = null)).first
+                            expectedUpdatedAt = requireNotNull(residual.remote.row?.updatedAt), expectedDeletedAt = null,
+                            operation = if (receiptedStore) CatalogProductOperation.create(System.currentTimeMillis()) else null)).first
                         CatalogResolutionResidual(residual.original.clientEventId, row.id, Math.toIntExact(residual.revision.revision),
                             seal.clientEventId, seal.metadataJson, residual.remote, residual.provenBaseFingerprint)
                     }
@@ -1368,16 +1402,18 @@ class DefaultInventoryRepository(
     )
     // A structurally usable binding can predate the first download. Only a
     // qualified baseline can prove that a missing product was absent offline.
-    internal suspend fun catalogCopy(scope: Task126OwnerStoreScope): CatalogCopy = db.withTransaction {
-        val binding = businessDataScopeBindingDao.get()?.toOwnerStoreScope()
-        if (binding == null || Task126OwnerStoreGate.validate(binding, scope) != Task126OwnerStoreGateDecision.Allowed)
-            return@withTransaction CatalogCopy.UNAVAILABLE
-        val baseline = syncRecoveryBaselineDao.get()
-        when {
-            baseline == null -> if (productDao.hasCatalogRows()) CatalogCopy.LEGACY else CatalogCopy.INITIAL
-            baseline.ownerHash == scope.ownerHash && baseline.storeScope == scope.storeId &&
-                baseline.deviceId == syncEventDeviceStateDao.get()?.deviceId &&
-                baseline.shopId.equals(shopIdFromStoreScope(scope.storeId), ignoreCase = true) -> CatalogCopy.COMPLETE
+    internal suspend fun catalogCopy(scope: Task126OwnerStoreScope): CatalogCopy {
+        // A single statement gives the same snapshot as the former group of reads,
+        // without queuing a Room writer transaction behind a full sync proof.
+        val copy = businessDataScopeBindingDao.catalogCopySnapshot() ?: return CatalogCopy.UNAVAILABLE
+        if (Task126OwnerStoreGate.validate(copy.binding.toOwnerStoreScope(), scope) != Task126OwnerStoreGateDecision.Allowed)
+            return CatalogCopy.UNAVAILABLE
+        return when {
+            copy.baselineId == null -> if (copy.hasProducts) CatalogCopy.LEGACY else CatalogCopy.INITIAL
+            copy.baselineOwner == scope.ownerHash && copy.baselineStore == scope.storeId &&
+                copy.baselineDevice != null && copy.baselineDevice == copy.currentDevice &&
+                copy.baselineShop != null && copy.baselineShop.equals(shopIdFromStoreScope(scope.storeId), ignoreCase = true) ->
+                    CatalogCopy.COMPLETE
             else -> CatalogCopy.UNAVAILABLE
         }
     }
@@ -1385,7 +1421,12 @@ class DefaultInventoryRepository(
     internal fun observeCatalogCopy(scope: Task126OwnerStoreScope): Flow<CatalogCopy> =
         db.invalidationTracker.createFlow("sync_recovery_baseline", "business_data_scope_binding",
             "sync_event_device_state", "products", emitInitialState = true)
-            .map { catalogCopy(scope) }.distinctUntilChanged()
+            .map { catalogCopy(scope) }
+            // Registering the first observer can queue behind a Room writer.
+            // Read the committed snapshot first. The initial invalidation above
+            // still rechecks after subscription, covering an intervening commit.
+            .onStart { emit(catalogCopy(scope)) }
+            .distinctUntilChanged()
 
     internal fun exactCatalogPage(barcode: String) = productDao.exactCatalogPage(barcode)
 
@@ -1640,30 +1681,34 @@ class DefaultInventoryRepository(
                     productDao.update(updated)
                     DefaultInventoryRepositoryTestHooks.afterLocalProductWrite?.invoke()
 
-                    val requestedAt = (DefaultInventoryRepositoryTestHooks.localProductMutationNow
-                        ?.invoke() ?: LocalDateTime.now()).format(tSFMT)
+                    // For a cloud row the price is a proposal until the parent CAS
+                    // commits. An independently queued price can outlive a rejected edit.
+                    if (!receiptedStore || productRemoteRefDao.getByProductId(updated.id)?.lastRemoteAppliedAt == null) {
+                        val requestedAt = (DefaultInventoryRepositoryTestHooks.localProductMutationNow
+                            ?.invoke() ?: LocalDateTime.now()).format(tSFMT)
 
-                    updated.purchasePrice?.takeIf {
-                        canonicalBaseline == null || "purchaseprice" in changedFields
-                    }?.let {
-                        priceDao.insertIfChanged(
-                            updated.id,
-                            "PURCHASE",
-                            it,
-                            uniquePriceEffectiveAtLocked(updated.id, "PURCHASE", requestedAt),
-                            "MANUAL",
-                        )
-                    }
-                    updated.retailPrice?.takeIf {
-                        canonicalBaseline == null || "retailprice" in changedFields
-                    }?.let {
-                        priceDao.insertIfChanged(
-                            updated.id,
-                            "RETAIL",
-                            it,
-                            uniquePriceEffectiveAtLocked(updated.id, "RETAIL", requestedAt),
-                            "MANUAL",
-                        )
+                        updated.purchasePrice?.takeIf {
+                            canonicalBaseline == null || "purchaseprice" in changedFields
+                        }?.let {
+                            priceDao.insertIfChanged(
+                                updated.id,
+                                "PURCHASE",
+                                it,
+                                uniquePriceEffectiveAtLocked(updated.id, "PURCHASE", requestedAt),
+                                "MANUAL",
+                            )
+                        }
+                        updated.retailPrice?.takeIf {
+                            canonicalBaseline == null || "retailprice" in changedFields
+                        }?.let {
+                            priceDao.insertIfChanged(
+                                updated.id,
+                                "RETAIL",
+                                it,
+                                uniquePriceEffectiveAtLocked(updated.id, "RETAIL", requestedAt),
+                                "MANUAL",
+                            )
+                        }
                     }
                     if (changedFields.isNotEmpty()) {
                         touchProductDirty(updated.id, changedFields, existing)
@@ -1737,17 +1782,22 @@ class DefaultInventoryRepository(
                     "RETAIL" -> current.copy(retailPrice = price)
                     else -> current
                 }
-                val effectiveAt = uniquePriceEffectiveAtLocked(productId, normalizedType, at)
-                val priceIntent = ProductPrice(
-                        productId = productId,
-                        type = normalizedType,
-                        price = price,
-                        effectiveAt = effectiveAt,
-                        source = source
-                    )
-                val priceID=priceDao.insert(priceIntent)
-                val inserted=priceID > 0L
-                if (b6Ticket!=null && inserted) PilotCommitTrace.b6CapturePrice(priceIntent.copy(id=priceID))
+                val cloudProposal = receiptedStore && priceChanged &&
+                    productRemoteRefDao.getByProductId(productId)?.lastRemoteAppliedAt != null
+                val inserted = if (cloudProposal) false else {
+                    val effectiveAt = uniquePriceEffectiveAtLocked(productId, normalizedType, at)
+                    val priceIntent = ProductPrice(
+                            productId = productId,
+                            type = normalizedType,
+                            price = price,
+                            effectiveAt = effectiveAt,
+                            source = source
+                        )
+                    val priceID=priceDao.insert(priceIntent)
+                    val inserted=priceID > 0L
+                    if (b6Ticket!=null && inserted) PilotCommitTrace.b6CapturePrice(priceIntent.copy(id=priceID))
+                    inserted
+                }
 
                 if (priceChanged) {
                     productDao.update(updated)
@@ -2070,6 +2120,53 @@ class DefaultInventoryRepository(
 
     override suspend fun getLastPriceBefore(productId: Long, type: String, before: String): Double? =
         withContext(Dispatchers.IO) { priceDao.getLastBefore(productId, type, before)?.price }
+
+    // Observed only by the price history and its editor summary. Remotely accepted rows
+    // sharing a legacy second are read-only and never enter a local write set.
+    override fun additionalPriceHistory(productId: Long): Flow<List<ProductPrice>> = kotlinx.coroutines.flow.flow {
+        val transport = catalogTransport ?: return@flow
+        suspend fun identity() = db.withTransaction {
+            val (scope, baseline) = localResolutionIdentity(::readCatalogResolutionScope)
+                ?: return@withTransaction null
+            val remoteID = productRemoteRefDao.getByProductId(productId)?.remoteId
+                ?: return@withTransaction null
+            Triple(scope, baseline.generationId, remoteID)
+        }
+        val stamp = businessDataScopeRuntimeGuard.withLocalBusinessReadFlight { identity() } ?: return@flow
+        val (scope, generation, id) = stamp
+        val cache = priceCacheDirectory?.let {
+            val key = task126OwnerHash(Json.encodeToString(scope) + "|" + generation + "|" + id)
+            java.io.File(it, "price-history-v1-" + key)
+        }
+        if (cache != null && cache.isFile) {
+            val prior = businessDataScopeRuntimeGuard.withLocalBusinessReadFlight {
+                val rows = runCatching { AdditionalPriceHistory(scope.shop, id).also { it.restore(cache) } }.getOrNull()
+                check(identity() == stamp)
+                rows?.display(productId)
+            }
+            if (prior != null) emit(prior)
+        }
+        val prices = AdditionalPriceHistory(scope.shop, id)
+        val current = businessDataScopeRuntimeGuard.withCurrentBusinessDataScopeFlight {
+            val remote = transport()
+            do {
+                check(identity() == stamp)
+                val page = businessScopedRemoteCall {
+                    remote.additionalPrices(scope.shop, id, scope.device, prices.cursor)
+                }.getOrThrow()
+                prices.append(page)
+            } while (page.size == AdditionalPriceHistory.PAGE_SIZE)
+            check(identity() == stamp)
+            requireCurrentBusinessDataScope()
+            if (cache != null) runCatching { prices.store(cache) }
+            requireCurrentBusinessDataScope()
+            prices.display(productId)
+        }
+        emit(current)
+    }.catch { failure ->
+        // Cache/network unavailability must not block reading local history.
+        if (failure is CancellationException) throw failure
+    }.flowOn(Dispatchers.IO)
 
     override fun getPriceSeries(productId: Long, type: String): Flow<List<ProductPrice>> =
         priceDao.getSeries(productId, type)
@@ -3107,6 +3204,19 @@ class DefaultInventoryRepository(
             categoryNamesById = categoryNamesById
         )
         val resolvedUpdatedProductEntities = actuallyChangedUpdates.map { it.second }
+        // The import preview can outlive a local edit or an incremental pull.
+        // Match it against the rows locked by this transaction before persisting
+        // a whole sheet. A later remote version must not authorize an old draft.
+        val importedCloudRows = mutableSetOf<Long>()
+        if (receiptedStore) {
+            for (batch in actuallyChangedUpdates.chunked(400)) {
+                val ids = batch.map { it.first.id }
+                val current = productDao.getCurrentDetailsByIds(ids).associate { it.product.id to it.product }
+                check(batch.all { (before, _) -> current[before.id] == before }) { "catalog_import_revision_changed" }
+                productRemoteRefDao.getByProductIds(ids).filter { it.lastRemoteAppliedAt != null }
+                    .mapTo(importedCloudRows) { it.productId }
+            }
+        }
 
         if (resolvedNewProducts.isNotEmpty()) {
             productDao.insertAll(resolvedNewProducts)
@@ -3175,11 +3285,11 @@ class DefaultInventoryRepository(
             }
             if (priceChanges.purchase) {
                 record("PURCHASE", product.oldPurchasePrice, prevTs, "IMPORT_PREV")
-                record("PURCHASE", product.purchasePrice, nowTs, "IMPORT")
+                if (productId !in importedCloudRows) record("PURCHASE", product.purchasePrice, nowTs, "IMPORT")
             }
             if (priceChanges.retail) {
                 record("RETAIL", product.oldRetailPrice, prevTs, "IMPORT_PREV")
-                record("RETAIL", product.retailPrice, nowTs, "IMPORT")
+                if (productId !in importedCloudRows) record("RETAIL", product.retailPrice, nowTs, "IMPORT")
             }
             return importedPriceRowsInserted - insertedBefore
         }
@@ -3248,7 +3358,16 @@ class DefaultInventoryRepository(
         val catalogDirtyProductIds = (insertedProductIds + updatedProductIds).toSet()
         createdSupplierIds.forEach { touchSupplierDirty(it) }
         createdCategoryIds.forEach { touchCategoryDirty(it) }
-        catalogDirtyProductIds.forEach { touchProductDirty(it) }
+        if (receiptedStore) {
+            insertedProductIds.forEach { touchProductDirty(it) }
+            for ((before, after) in actuallyChangedUpdates) {
+                val fields = productChangedFields(before, after)
+                check(fields.isNotEmpty()) { "catalog_import_missing_fields" }
+                touchProductDirty(after.id, fields, before)
+            }
+        } else {
+            catalogDirtyProductIds.forEach { touchProductDirty(it) }
+        }
         val priceOnlyProductIds = priceChangedProductIds - catalogDirtyProductIds
         var productRefsCreatedForPriceOnly = 0
         priceOnlyProductIds.forEach { productId ->
@@ -7133,6 +7252,10 @@ class DefaultInventoryRepository(
                 val key = ProductPriceBusinessKey(candidate.localProductId, row.type, row.effectiveAt)
                 val existing = existingPricesByKey[key]
                 if (existing != null) {
+                    require(existing.price == row.price &&
+                        existingPriceRefsByPriceId[existing.id]?.remoteId.let { it == null || it == row.id }) {
+                        "price_history_identity_conflict"
+                    }
                     if (existingPriceRefsByPriceId[existing.id] == null) {
                         refsToInsert += ProductPriceRemoteRef(productPriceId = existing.id, remoteId = row.id)
                     }
@@ -9312,6 +9435,15 @@ class DefaultInventoryRepository(
         val productTotal = productDao.count()
         val entries = readLocalBusinessEntries(db, ownerUserId, shopId?.let { "shop:$it" }.orEmpty())
         val effective = loadBusinessResolutionSnapshot(db, ownerUserId, shopId?.let { "shop:$it" }.orEmpty(), entries)
+        val receipts = receiptedStore || remote.requiresProductReceipts
+        val proposalTimes = buildMap {
+            for (entry in entries) {
+                if (entry.eventType != BUSINESS_RESOLUTION_EVENT) continue
+                val record = BusinessResolutionLedger.decode(entry)
+                val intent = record.intent ?: continue
+                put(requireNotNull(record.remoteId) to intent.revision, entry.createdAtMs)
+            }
+        }
         val suspendedIds = entries.filter { it.eventType == BUSINESS_WRITE_EVENT && effective?.supersededAttempt(it) != true }
             .flatMap { decodeResolutionAttempt(it).payload.revisions.filter { revision -> revision.domain == "PRODUCT" }.map { it.remoteId } }.toSet()
         val candidates = productDao.getEffectiveCatalogPushCandidates(effectiveResolvedProductRevisions()).filter {
@@ -9334,7 +9466,9 @@ class DefaultInventoryRepository(
                 continue
             }
             val p = canonicalizeProductForCatalogPush(candidate.product)
-            val productForPush = p.copy(
+            // The latest independently imported history point is not an edit
+            // of the current list price. In particular it cannot replace a proposal.
+            val productForPush = if (receipts && candidate.remoteRef?.lastRemoteAppliedAt != null) p else p.copy(
                 purchasePrice = candidate.lastPurchase ?: p.purchasePrice,
                 retailPrice = candidate.lastRetail ?: p.retailPrice
             )
@@ -9353,9 +9487,12 @@ class DefaultInventoryRepository(
                         val startedAt = System.currentTimeMillis()
                         // Seal the version of the row the operator actually edited. A newer
                         // read at dispatch time must never authorize this earlier intent.
-                        val version = ref.remoteUpdatedAt?.takeIf { shopId != null && it.isNotBlank() }
+                        val version = ref.remoteUpdatedAt?.takeIf { !shopId.isNullOrBlank() && it.isNotBlank() }
+                        if (receipts) requireNotNull(version) { "catalog_missing_shop_or_version" }
+                        val proposal = proposalTimes[ref.remoteId to ref.localChangeRevision]
                         val payload = BusinessWritePayload(
                             kind = if (version != null) "PATCH_CONDITIONAL" else "PATCH",
+                            operation = if (receipts) CatalogProductOperation.create(proposal ?: startedAt) else null,
                             patchId = CatalogTextCanonicalizer.remoteId(ref.remoteId),
                             patch = patch,
                             revisions = listOf(productWriteRevision(productForPush, ref, ownerUserId, shopId)),
@@ -9379,6 +9516,9 @@ class DefaultInventoryRepository(
                     accumulator.completed++
                     reportProductPushProgress(progressReporter, accumulator.completed, candidates.size)
                 } else {
+                    if (receipts) check(ref.lastRemoteAppliedAt == null && ref.remoteUpdatedAt == null && ref.lastRemotePayloadFingerprint == null) {
+                        "catalog_existing_product_needs_versioned_intent"
+                    }
                     val row = buildProductPushRow(
                         product = productForPush,
                         ref = ref,

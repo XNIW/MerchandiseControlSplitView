@@ -238,6 +238,49 @@ class LocalBusinessReadGateTest {
         }
     }
 
+    @Test fun manualHistoryInsertSurvivesOnlyTheSameLocalGrantBecomingCloudReady() = runTest {
+        val fixture = managedFixture()
+        val tracker = fixture.tracker
+        val gate = LocalBusinessReadGate(fixture.application)
+        val ready = tracker.businessDataScopeState.value
+        val offline = ready.copy(status = Task126BusinessDataScopeStatus.CHECKING,
+            localAccessScope = ready.boundScope)
+        tracker.updateBusinessDataScopeState(offline)
+        val admission = gate.snapshot()
+        assertTrue(gate.isWriteCurrent(admission))
+        val result = gate.runManualInsert(admission) {
+            tracker.requireCurrentBusinessDataScope()
+            tracker.updateBusinessDataScopeState(ready)
+            42L
+        }
+        assertEquals(42L, result)
+        assertFalse(gate.isWriteCurrent(admission))
+        assertEquals(admission.writeStamp, gate.snapshot().writeStamp)
+        assertEquals(admission.stamp, gate.snapshot().stamp)
+        assertTrue(gate.canShowManualInsert(admission))
+        fixture.identity.value = fixture.identity.value!!.copy(authGeneration = 2L)
+        assertFalse(gate.canShowManualInsert(admission))
+    }
+
+    @Test fun manualHistoryInsertCannotCrossAuthorizationAbaOrLocalWithdrawal() = runTest {
+        val fixture = managedFixture()
+        val tracker = fixture.tracker
+        val gate = LocalBusinessReadGate(fixture.application)
+        val ready = tracker.businessDataScopeState.value
+        val first = gate.snapshot()
+        tracker.updateBusinessDataScopeState(ready.copy(localWritesAllowed = false))
+        assertFalse(gate.canShowManualInsert(first))
+        tracker.updateBusinessDataScopeState(ready)
+        assertFalse(gate.canShowManualInsert(first))
+        assertNull(gate.runManualInsert(first) { fail(); 1L })
+        val second = gate.snapshot()
+        tracker.withBusinessDataScopeTransition { }
+        assertFalse(gate.canShowManualInsert(second))
+        val last = gate.snapshot()
+        fixture.identity.value = null
+        assertFalse(gate.canShowManualInsert(last))
+    }
+
     @Test fun oneShotNeverReacquiresAuthorityForOldStampOrDeniedEntry() = runTest {
         val fixture = managedFixture()
         val gate = LocalBusinessReadGate(fixture.application)

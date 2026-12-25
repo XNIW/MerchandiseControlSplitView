@@ -945,10 +945,10 @@ class ExcelViewModel(
                 wasExported = false
             )
 
-            val newUid = localReadGate.runIfCurrent(admission) {
+            val newUid = localReadGate.runManualInsert(admission) {
                 repository.insertHistoryEntry(newEntry)
             } ?: return@launch
-            if (newUid <= 0L || !localReadGate.isWriteCurrent(admission)) return@launch
+            if (newUid <= 0L || !localReadGate.canShowManualInsert(admission)) return@launch
             clearBusinessPresentation()
             populateStateFromEntry(newEntry.copy(uid = newUid))
             onResult(newUid)

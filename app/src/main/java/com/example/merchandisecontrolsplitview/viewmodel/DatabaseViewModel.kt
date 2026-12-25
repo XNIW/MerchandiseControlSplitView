@@ -3904,6 +3904,9 @@ class DatabaseViewModel(
             else flowOf(null)
         }
 
+    fun additionalPriceHistory(productId: Long) =
+        localReadGate.observe(emptyList<ProductPrice>()) { repository.additionalPriceHistory(productId) }
+
     fun getPriceSeries(productId: Long, type: String) =
         localReadGate.observe(emptyList<ProductPrice>()) { repository.getPriceSeries(productId, type) }
 

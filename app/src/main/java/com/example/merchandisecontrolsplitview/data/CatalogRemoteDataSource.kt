@@ -5,8 +5,23 @@ package com.example.merchandisecontrolsplitview.data
  * transport PostgREST / errori di rete restano qui; Room e bridge solo in [InventoryRepository].
  */
 interface CatalogRemoteDataSource {
+    /** A property of the installed adapter, never inferred from an HTTP failure. */
+    val requiresProductReceipts: Boolean get() = false
 
     val isConfigured: Boolean
+
+    suspend fun additionalPrices(
+        shop: String, product: String, device: String, before: Long?
+    ): Result<List<AdditionalPrice>> = Result.failure(
+        UnsupportedOperationException("Additional prices unavailable")
+    )
+
+    suspend fun applyProductWithReceipt(
+        id: String, owner: String, shop: String, device: String,
+        operation: CatalogProductOperation, expected: String, patch: InventoryProductPatch
+    ): Result<CatalogProductResult> = Result.failure(
+        UnsupportedOperationException("The product receipt contract is unavailable")
+    )
 
     suspend fun upsertSuppliers(rows: List<InventorySupplierRow>): Result<Unit>
 

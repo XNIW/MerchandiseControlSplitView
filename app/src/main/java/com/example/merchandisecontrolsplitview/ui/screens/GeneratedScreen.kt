@@ -560,53 +560,69 @@ fun GeneratedScreen(
     var cameraTicket by rememberSaveable(entryUid) { mutableStateOf<String?>(null) }
     val scanFailure = stringResource(R.string.scanner_product_lookup_failed)
     val scanNeedsVerification = stringResource(R.string.catalog_verification_required)
+    fun resolveManualBarcode(code: String, ticket: DatabaseViewModel.ScanTicket) {
+        if (!databaseViewModel.scanIsCurrent(ticket) || showManualEntryDialog) return
+        fun openGridMatch(): Boolean {
+            val index = manualBarcodeIndex(excelData, code)
+            if (index < 0) return false
+            productToEditIndex = index
+            productDataToPrefill = null
+            scannedBarcodeForManualAdd = null
+            Toast.makeText(context, productAlreadyInListText, Toast.LENGTH_SHORT).show()
+            showManualEntryDialog = true
+            return true
+        }
+        if (excelData.firstOrNull()?.contains("barcode") != true || openGridMatch()) return
+        scope.launch {
+            val lookup = databaseViewModel.lookupScannedBarcode(code, ticket)
+            if (!databaseViewModel.scanIsCurrent(ticket) || showManualEntryDialog ||
+                excelData.firstOrNull()?.contains("barcode") != true || openGridMatch()) return@launch
+            when (lookup) {
+                is ScannedBarcodeLookupResult.Resolved -> {
+                    productToEditIndex = null
+                    scannedBarcodeForManualAdd = null
+                    productDataToPrefill = lookup.destination
+                    Toast.makeText(context, productFoundInDbText, Toast.LENGTH_SHORT).show()
+                }
+                is ScannedBarcodeLookupResult.VerifyOnline -> {
+                    pendingScan = PendingScan(code, ticket, lookup.owner)
+                    return@launch
+                }
+                ScannedBarcodeLookupResult.AbsentOffline -> {
+                    productToEditIndex = null
+                    productDataToPrefill = null
+                    scannedBarcodeForManualAdd = code
+                }
+                ScannedBarcodeLookupResult.StaleScope -> return@launch
+                else -> {
+                    Toast.makeText(context, if (lookup == ScannedBarcodeLookupResult.Failed)
+                        scanFailure else scanNeedsVerification, Toast.LENGTH_LONG).show()
+                    return@launch
+                }
+            }
+            showManualEntryDialog = true
+        }
+    }
+
+    var keyboardTicket by remember(entryUid, databaseViewModel) { mutableStateOf<DatabaseViewModel.ScanTicket?>(null) }
+    keyboardTicket?.takeIf { isManualEntry && !showManualEntryDialog }?.let { ticket ->
+        if (com.example.merchandisecontrolsplitview.ui.LocalBusinessRouteVisible.current) {
+            ManualBarcodeDialog(onDismiss = { keyboardTicket = null }) { code ->
+                keyboardTicket = null
+                if (!isExiting && !isSavingOrReverting && !pendingExitAfterSuccessfulSync) {
+                    resolveManualBarcode(code, ticket)
+                }
+            }
+        }
+    }
+
     val scanLauncher = rememberLauncherForActivityResult(ScanContract()) { result ->
         val camera = databaseViewModel.consumeCamera(cameraTicket)
         cameraTicket = null
         result?.contents?.let { code ->
             if (isManualEntry) {
                 val ticket = camera ?: return@let
-                if (!databaseViewModel.scanIsCurrent(ticket) || showManualEntryDialog) return@let
-                fun openGridMatch(): Boolean {
-                    val index = manualBarcodeIndex(excelData, code)
-                    if (index < 0) return false
-                    productToEditIndex = index
-                    productDataToPrefill = null
-                    scannedBarcodeForManualAdd = null
-                    Toast.makeText(context, productAlreadyInListText, Toast.LENGTH_SHORT).show()
-                    showManualEntryDialog = true
-                    return true
-                }
-                if (excelData.firstOrNull()?.contains("barcode") != true || openGridMatch()) return@let
-                scope.launch {
-                    val lookup = databaseViewModel.lookupScannedBarcode(code, ticket)
-                    if (!databaseViewModel.scanIsCurrent(ticket) || showManualEntryDialog ||
-                        excelData.firstOrNull()?.contains("barcode") != true || openGridMatch()) return@launch
-                    when (lookup) {
-                        is ScannedBarcodeLookupResult.Resolved -> {
-                            productToEditIndex = null
-                            scannedBarcodeForManualAdd = null
-                            productDataToPrefill = lookup.destination
-                            Toast.makeText(context, productFoundInDbText, Toast.LENGTH_SHORT).show()
-                        }
-                        is ScannedBarcodeLookupResult.VerifyOnline -> {
-                            pendingScan = PendingScan(code, ticket, lookup.owner)
-                            return@launch
-                        }
-                        ScannedBarcodeLookupResult.AbsentOffline -> {
-                            productToEditIndex = null
-                            productDataToPrefill = null
-                            scannedBarcodeForManualAdd = code
-                        }
-                        ScannedBarcodeLookupResult.StaleScope -> return@launch
-                        else -> {
-                            Toast.makeText(context, if (lookup == ScannedBarcodeLookupResult.Failed)
-                                scanFailure else scanNeedsVerification, Toast.LENGTH_LONG).show()
-                            return@launch
-                        }
-                    }
-                    showManualEntryDialog = true
-                }
+                resolveManualBarcode(code, ticket)
             } else {
                 val matches =
                     excelData.flatMapIndexed { r, row -> row.mapIndexedNotNull { c, v -> if (v == code) r to c else null } }
@@ -1041,6 +1057,12 @@ fun GeneratedScreen(
                     visible = excelData.isNotEmpty() && generated,
                     isManualEntry = isManualEntry,
                     onLaunchScanner = { launchMainScanner() },
+                    onEnterBarcode = {
+                        if (!isExiting && !isSavingOrReverting && !pendingExitAfterSuccessfulSync &&
+                            !showManualEntryDialog && pendingScan == null && keyboardTicket == null) {
+                            keyboardTicket = databaseViewModel.beginScan()
+                        }
+                    },
                     onOpenSearch = {
                         showSearchDialog = true
                     },
@@ -1740,11 +1762,37 @@ private fun GeneratedScreenGridHost(
     }
 }
 
+/** Keyboard and camera share admission, exact lookup and duplicate handling. */
+@Composable
+internal fun ManualBarcodeDialog(onDismiss: () -> Unit, onSubmit: (String) -> Unit) {
+    var code by remember { mutableStateOf("") }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(R.string.add_product)) },
+        text = {
+            OutlinedTextField(
+                value = code,
+                onValueChange = { code = it },
+                label = { Text(stringResource(R.string.header_barcode)) },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth().testTag("inventory.manual.barcode")
+            )
+        },
+        confirmButton = {
+            TextButton(onClick = { onSubmit(code) }, enabled = code.isNotBlank()) {
+                Text(stringResource(R.string.confirm))
+            }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.cancel)) } }
+    )
+}
+
 @Composable
 private fun GeneratedScreenFabArea(
     visible: Boolean,
     isManualEntry: Boolean,
     onLaunchScanner: () -> Unit,
+    onEnterBarcode: () -> Unit,
     onOpenSearch: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -1757,7 +1805,15 @@ private fun GeneratedScreenFabArea(
         verticalArrangement = Arrangement.spacedBy(spacing.md),
         horizontalAlignment = Alignment.End
     ) {
-        if (!isManualEntry) {
+        if (isManualEntry) {
+            SmallFloatingActionButton(
+                onClick = onEnterBarcode,
+                containerColor = MaterialTheme.colorScheme.surfaceColorAtElevation(4.dp),
+                contentColor = MaterialTheme.colorScheme.onSurfaceVariant
+            ) {
+                Icon(Icons.AutoMirrored.Filled.PlaylistAdd, contentDescription = stringResource(R.string.add_product))
+            }
+        } else {
             SmallFloatingActionButton(
                 onClick = onOpenSearch,
                 containerColor = MaterialTheme.colorScheme.surfaceColorAtElevation(4.dp),

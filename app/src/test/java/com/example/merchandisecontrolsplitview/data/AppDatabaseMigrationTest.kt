@@ -1885,6 +1885,60 @@ class AppDatabaseMigrationTest {
     }
 
     @Test
+    fun `146 exported v22 and candidate v23 preserve price bridges and ambiguous work on disk`() = runTest {
+        for (version in listOf(22, 23)) {
+            val name = "task146-$version-reopen.db"
+            val file = File("schemas/${AppDatabase::class.java.name}/$version.json")
+            val schema = org.json.JSONObject(file.readText()).getJSONObject("database")
+            assertEquals(version, schema.getInt("version"))
+            val body = """{"version":1,"kind":"PATCH_CONDITIONAL","retailPrice":1850}"""
+            createLegacyDatabase(name, version) { sql ->
+                val entities = schema.getJSONArray("entities")
+                for (i in 0 until entities.length()) {
+                    val table = entities.getJSONObject(i)
+                    fun execute(template: String) {
+                        sql.execSQL(template.replace("\${TABLE_NAME}", table.getString("tableName")))
+                    }
+                    execute(table.getString("createSql"))
+                    val indices = table.optJSONArray("indices") ?: continue
+                    for (j in 0 until indices.length()) execute(indices.getJSONObject(j).getString("createSql"))
+                }
+                val views = schema.getJSONArray("views")
+                for (i in 0 until views.length()) {
+                    val view = views.getJSONObject(i)
+                    sql.execSQL(view.getString("createSql").replace("\${VIEW_NAME}", view.getString("viewName")))
+                }
+                val setup = schema.getJSONArray("setupQueries")
+                for (i in 0 until setup.length()) sql.execSQL(setup.getString(i))
+                sql.execSQL("INSERT INTO products(id, barcode, retailPrice, stockQuantity) VALUES(7,'000010',1850,4.125)")
+                sql.execSQL("INSERT INTO product_remote_refs(productId,remoteId,localChangeRevision,lastSyncedLocalRevision,localChangedFields) VALUES(7,'product',5,4,'retailprice')")
+                sql.execSQL("INSERT INTO product_prices(id,productId,type,price,effectiveAt,createdAt) VALUES(9,7,'RETAIL',1650,'2026-01-10 00:00:00','2026-01-10 00:00:00')")
+                sql.execSQL("INSERT INTO product_price_remote_refs(productPriceId,remoteId) VALUES(9,'price')")
+                sql.execSQL("INSERT INTO pending_catalog_tombstones(entityType,remoteId,enqueuedAtMs,attemptCount) VALUES('PRODUCT','old',12,3)")
+                sql.execSQL("INSERT INTO sync_event_outbox(ownerUserId,storeScope,domain,eventType,clientEventId,changedCount,entityIdsJson,metadataJson,createdAtMs,attemptCount,lastErrorType) " +
+                    "VALUES('owner','shop','PATCH_CONDITIONAL','LOCAL_BUSINESS_WRITE_V1','key',1,'[]',?,50,2,'business_write_conditional_replay_unconfirmed')",
+                    arrayOf(body))
+            }
+            repeat(2) {
+                val db = openMigratedDatabase(name)
+                assertEquals("23", querySingleValue(db, "PRAGMA user_version"))
+                assertEquals("1", querySingleValue(db, """SELECT count(*) FROM products p
+                    JOIN product_remote_refs r ON r.productId=p.id JOIN product_prices h ON h.productId=p.id
+                    JOIN product_price_remote_refs pr ON pr.productPriceId=h.id
+                    WHERE p.barcode='000010' AND p.retailPrice=1850 AND p.stockQuantity=4.125 AND h.price=1650
+                    AND h.effectiveAt='2026-01-10 00:00:00' AND pr.remoteId='price' AND r.remoteId='product'
+                    AND r.localChangeRevision=5 AND r.lastSyncedLocalRevision=4 AND r.remoteUpdatedAt IS NULL"""))
+                assertEquals(body, querySingleValue(db, """SELECT metadataJson FROM sync_event_outbox
+                    WHERE clientEventId='key' AND attemptCount=2 AND lastErrorType='business_write_conditional_replay_unconfirmed'"""))
+                assertEquals("1", querySingleValue(db, """SELECT count(*) FROM pending_catalog_tombstones
+                    WHERE remoteId='old' AND attemptCount=3 AND expectedUpdatedAt IS NULL AND archiveBlock IS NULL"""))
+                db.openHelper.writableDatabase.query("PRAGMA foreign_key_check").use { assertFalse(it.moveToFirst()) }
+                db.close()
+            }
+        }
+    }
+
+    @Test
     fun `migration 22 to 23 retains legacy tombstones without inventing a version`() = runTest {
         val dbName = "archive-version-22-23.db"
         createLegacyDatabase(dbName, version = 22) { db ->

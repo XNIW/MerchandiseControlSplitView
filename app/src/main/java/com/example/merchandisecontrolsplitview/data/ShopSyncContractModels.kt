@@ -27,6 +27,20 @@ enum class ShopSyncRowDomain(val wireValue: String) {
  * image-version fields, whose endpoint contracts are separate.
  */
 internal fun canonicalShopSyncRecoveryEntityIdOrNull(value: String): String? {
+    // Repeated physical readback sees canonical wire IDs. A fixed-width
+    // ASCII match already has exactly the UUID round-trip representation.
+    // Keep normalization and the original parser for every other input.
+    if (value.length == 36 && value[14] in '1'..'5' && value[19] in "89ab") {
+        var index = 0
+        while (index < value.length) {
+            val c = value[index]
+            if (index == 8 || index == 13 || index == 18 || index == 23) {
+                if (c != '-') break
+            } else if (c !in '0'..'9' && c !in 'a'..'f') break
+            index++
+        }
+        if (index == 36) return value
+    }
     val canonical = value.trim().lowercase()
     if (!SHOP_SYNC_RECOVERY_ENTITY_ID_PATTERN.matches(canonical)) return null
     return canonical.takeIf {

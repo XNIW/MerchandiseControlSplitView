@@ -46,7 +46,8 @@ internal data class BusinessWritePayload(
     val patch: InventoryProductPatch? = null,
     val revisions: List<BusinessWriteRevision>,
     @EncodeDefault(EncodeDefault.Mode.NEVER) val expectedUpdatedAt: String? = null,
-    @EncodeDefault(EncodeDefault.Mode.NEVER) val expectedDeletedAt: String? = null
+    @EncodeDefault(EncodeDefault.Mode.NEVER) val expectedDeletedAt: String? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER) val operation: CatalogProductOperation? = null
 )
 
 internal sealed interface BusinessWriteConfirmation {
@@ -55,7 +56,9 @@ internal sealed interface BusinessWriteConfirmation {
 }
 
 /** Zero rows describes only this dispatch. In particular it cannot confirm an earlier lost response. */
-internal class BusinessWriteConditionalNoMatch(val readback: QualifiedCatalogConflictRemote) :
+internal class BusinessWriteConditionalNoMatch(
+    val readback: QualifiedCatalogConflictRemote, val receipted: Boolean = false
+) :
     IllegalStateException("business_write_conditional_no_match")
 
 @Serializable
@@ -72,6 +75,10 @@ internal data class BusinessWriteAttempt(
 /** Validate the immutable typed call once, before either replay or recovery projection. */
 internal fun validateBusinessWritePayload(attempt: BusinessWriteAttempt) {
     val p=attempt.payload
+    p.operation?.let {
+        it.checkValid()
+        require(p.kind == "PATCH_CONDITIONAL" && !attempt.shop.isNullOrBlank() && p.expectedDeletedAt == null)
+    }
     val domain=when(p.kind) {
         "SUPPLIERS" -> "SUPPLIER"; "CATEGORIES" -> "CATEGORY"; "PRODUCTS", "PATCH", "PATCH_CONDITIONAL" -> "PRODUCT"
         "PRICES" -> "PRICE"; "HISTORY" -> "HISTORY"
@@ -292,7 +299,9 @@ internal class BusinessWriteOutbox(
             val error = result.exceptionOrNull()
             val sqlState = error?.let(SyncErrorClassifier::classify)?.postgrestCode
             val firstDispatch = entry.attemptCount == 0 && entry.lastAttemptAtMs == null && entry.lastErrorType == null
-            val proof = if (firstDispatch && error is BusinessWriteConditionalNoMatch) {
+            val proof = if (error is BusinessWriteConditionalNoMatch && error.receipted) {
+                BusinessResolutionLedger.encodeNoCommitProof(stamped, receipted = true)
+            } else if (firstDispatch && error is BusinessWriteConditionalNoMatch) {
                 BusinessResolutionLedger.encodeNoCommitProof(stamped, conditionalZero = true)
             } else if (firstDispatch && error != null && rejectedWithoutCommit(error) && sqlState in setOf("23503", "23505")) {
                 BusinessResolutionLedger.encodeNoCommitProof(stamped, sqlState)

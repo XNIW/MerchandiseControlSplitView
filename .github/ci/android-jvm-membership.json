@@ -155,6 +155,10 @@
           "name": "manifest wires MerchandiseControlApplication with singleton repository owner"
         },
         {
+          "classname": "com.example.merchandisecontrolsplitview.MerchandiseControlApplicationTest",
+          "name": "146 only a transient linked shops failure retains the foreground retry owner"
+        },
+        {
           "classname": "com.example.merchandisecontrolsplitview.data.SupabaseAuthLifecycleTest",
           "name": "Google picker cancellation cannot dismiss an unverified cleanup error"
         },
@@ -271,7 +275,7 @@
           "name": "ownedApplicationBootstrapUsesRealSdkMainLifecycleAndDrainsAllOwnedScopes"
         }
       ],
-      "total": 65,
+      "total": 66,
       "class_count": 6,
       "allowed_skips": []
     },
@@ -578,6 +582,10 @@
           "name": "manifest wires MerchandiseControlApplication with singleton repository owner"
         },
         {
+          "classname": "com.example.merchandisecontrolsplitview.MerchandiseControlApplicationTest",
+          "name": "146 only a transient linked shops failure retains the foreground retry owner"
+        },
+        {
           "classname": "com.example.merchandisecontrolsplitview.data.AppDatabaseMigrationTest",
           "name": "fresh current schema opens and Options status DAO queries execute"
         },
@@ -663,7 +671,15 @@
         },
         {
           "classname": "com.example.merchandisecontrolsplitview.data.AppDatabaseMigrationTest",
-          "name": "production migration registry is contiguous forward-only through 21 to 22"
+          "name": "146 exported v22 and candidate v23 preserve price bridges and ambiguous work on disk"
+        },
+        {
+          "classname": "com.example.merchandisecontrolsplitview.data.AppDatabaseMigrationTest",
+          "name": "migration 22 to 23 retains legacy tombstones without inventing a version"
+        },
+        {
+          "classname": "com.example.merchandisecontrolsplitview.data.AppDatabaseMigrationTest",
+          "name": "production migration registry is contiguous forward-only through 22 to 23"
         },
         {
           "classname": "com.example.merchandisecontrolsplitview.data.AutomaticRecoveryRetryMetadataTest",
@@ -960,6 +976,10 @@
         {
           "classname": "com.example.merchandisecontrolsplitview.data.CatalogDiskTest",
           "name": "firstBindingAndMissingBaselineNeverProveAbsence"
+        },
+        {
+          "classname": "com.example.merchandisecontrolsplitview.data.CatalogDiskTest",
+          "name": "catalogAvailabilityUsesCommittedWalSnapshotDuringBackgroundWriter"
         },
         {
           "classname": "com.example.merchandisecontrolsplitview.data.CatalogPreviewRepositoryTest",
@@ -2636,6 +2656,54 @@
         {
           "classname": "com.example.merchandisecontrolsplitview.data.PersistedCatalogConflictRepositoryTest",
           "name": "wholeRejectedBatchResolvesAAndDispatchesResidualBOnceAcrossReopen"
+        },
+        {
+          "classname": "com.example.merchandisecontrolsplitview.data.PersistedCatalogConflictRepositoryTest",
+          "name": "activeMobileStoreNeverSendsUnversionedUpdate"
+        },
+        {
+          "classname": "com.example.merchandisecontrolsplitview.data.PersistedCatalogConflictRepositoryTest",
+          "name": "archiveRetainsRenderedRemoteVersionAcrossReopen"
+        },
+        {
+          "classname": "com.example.merchandisecontrolsplitview.data.PersistedCatalogConflictRepositoryTest",
+          "name": "lostReceiptReplaysSameOperationAfterRoomReopenAndDoesNotOverwriteColleague"
+        },
+        {
+          "classname": "com.example.merchandisecontrolsplitview.data.PersistedCatalogConflictRepositoryTest",
+          "name": "mobileExistingProductCannotBeSentWithMissingShop"
+        },
+        {
+          "classname": "com.example.merchandisecontrolsplitview.data.PersistedCatalogConflictRepositoryTest",
+          "name": "mobileImportOfExistingProductUsesItsVersionAndDoesNotPublishASecondPrice"
+        },
+        {
+          "classname": "com.example.merchandisecontrolsplitview.data.PersistedCatalogConflictRepositoryTest",
+          "name": "mobileReceiptReturningAcrossShopAbaCannotConfirmUnderAnExpiredLease"
+        },
+        {
+          "classname": "com.example.merchandisecontrolsplitview.data.PersistedCatalogConflictRepositoryTest",
+          "name": "ordinarySaveAgainstNewerPeerRetainsIntentAfterReopen"
+        },
+        {
+          "classname": "com.example.merchandisecontrolsplitview.data.PersistedCatalogConflictRepositoryTest",
+          "name": "ordinarySaveLosingResponseDoesNotWriteTwiceOrInventAcknowledgement"
+        },
+        {
+          "classname": "com.example.merchandisecontrolsplitview.data.PersistedCatalogConflictRepositoryTest",
+          "name": "proposalIsRetainedByDecisionWithoutIndependentAppliedChild"
+        },
+        {
+          "classname": "com.example.merchandisecontrolsplitview.data.PersistedCatalogConflictRepositoryTest",
+          "name": "rejectedPriceRemainsOneLogicalAttemptAcrossRestart"
+        },
+        {
+          "classname": "com.example.merchandisecontrolsplitview.data.PersistedCatalogConflictRepositoryTest",
+          "name": "staleMobileImportCannotOverwriteANewerLocalEdit"
+        },
+        {
+          "classname": "com.example.merchandisecontrolsplitview.data.PersistedCatalogConflictRepositoryTest",
+          "name": "zeroRowArchiveIsHeldAcrossReopenWithoutDeletingTheNewerPeer"
         },
         {
           "classname": "com.example.merchandisecontrolsplitview.data.PhysicalParentEntityIdMemoTest",
@@ -4830,6 +4898,14 @@
           "name": "guardedConditionalPatchNeverDispatchesForRevokedDeviceAndForwardsExactContractWhenActive"
         },
         {
+          "classname": "com.example.merchandisecontrolsplitview.data.SupabaseCatalogConditionalWriteTest",
+          "name": "legacyProductArchiveCannotSilentlyRemoveANewerProduct"
+        },
+        {
+          "classname": "com.example.merchandisecontrolsplitview.data.SupabaseCatalogConditionalWriteTest",
+          "name": "versionedArchiveRequiresExactlyOneMatchingTombstone"
+        },
+        {
           "classname": "com.example.merchandisecontrolsplitview.data.SupabaseRealtimeSessionSubscriberLiveTest",
           "name": "live realtime insert is materialized into Room"
         },
@@ -6262,6 +6338,14 @@
           "name": "parseUserQuantityInput accepts pasted grouped integers from CL display"
         },
         {
+          "classname": "com.example.merchandisecontrolsplitview.util.ClNumberFormattersTest",
+          "name": "editorStockDistinguishesMixedSeparatorsFromWholeClpPrices"
+        },
+        {
+          "classname": "com.example.merchandisecontrolsplitview.util.ClNumberFormattersTest",
+          "name": "editorStockKeepsThreeDecimalPlacesOnBlurAndSave"
+        },
+        {
           "classname": "com.example.merchandisecontrolsplitview.util.DatabaseExportWriterTest",
           "name": "buildDatabaseExportDisplayName follows full and partial naming rules"
         },
@@ -7678,6 +7762,14 @@
           "name": "sameIdentityWithdrawalCancelsDaoKeepsLastValueAndResubscribesOnlyAfterAdmission"
         },
         {
+          "classname": "com.example.merchandisecontrolsplitview.viewmodel.LocalBusinessReadGateTest",
+          "name": "manualHistoryInsertCannotCrossAuthorizationAbaOrLocalWithdrawal"
+        },
+        {
+          "classname": "com.example.merchandisecontrolsplitview.viewmodel.LocalBusinessReadGateTest",
+          "name": "manualHistoryInsertSurvivesOnlyTheSameLocalGrantBecomingCloudReady"
+        },
+        {
           "classname": "com.example.merchandisecontrolsplitview.viewmodel.StorefrontDatabaseViewModelTest",
           "name": "ACK lost survives restart and sends successor once after exact replay"
         },
@@ -7776,10 +7868,58 @@
         {
           "classname": "com.example.merchandisecontrolsplitview.viewmodel.StorefrontDatabaseViewModelTest",
           "name": "visible summaries continue beyond one hundred without duplicate reload"
+        },
+        {
+          "classname": "com.example.merchandisecontrolsplitview.data.CatalogProductRequestTest",
+          "name": "extraHistoryPreservesOrderAndRejectsCrossProductAndReplay"
+        },
+        {
+          "classname": "com.example.merchandisecontrolsplitview.data.CatalogProductRequestTest",
+          "name": "sealedFieldsAndNumericRepresentationSurviveReplay"
+        },
+        {
+          "classname": "com.example.merchandisecontrolsplitview.data.CatalogProductRequestTest",
+          "name": "staleAndAppliedRequireOriginalOperation"
+        },
+        {
+          "classname": "com.example.merchandisecontrolsplitview.data.PreparedManifestActivationTest",
+          "name": "changedStagingOrPhysicalDataAtSameCountIsRejected"
+        },
+        {
+          "classname": "com.example.merchandisecontrolsplitview.data.PreparedManifestActivationTest",
+          "name": "differentGenerationOrJournalOrTombstoneCannotReuseProof"
+        },
+        {
+          "classname": "com.example.merchandisecontrolsplitview.data.PreparedManifestActivationTest",
+          "name": "editFromSecondConnectionIsRetained"
+        },
+        {
+          "classname": "com.example.merchandisecontrolsplitview.data.PreparedManifestActivationTest",
+          "name": "exactCopyCanSwitchAndOnlyRetiresTheOldManifest"
+        },
+        {
+          "classname": "com.example.merchandisecontrolsplitview.data.PreparedManifestActivationTest",
+          "name": "interruptionAfterFirstBatchKeepsOldRowsAndNeverPublishesThePrefix"
+        },
+        {
+          "classname": "com.example.merchandisecontrolsplitview.data.PreparedManifestActivationTest",
+          "name": "interruptionAndReopenLeaveOnlyPreviousBaselineAuthoritative"
+        },
+        {
+          "classname": "com.example.merchandisecontrolsplitview.data.PreparedManifestActivationTest",
+          "name": "interveningEditOnWriterInvalidatesProofEvenAfterAba"
+        },
+        {
+          "classname": "com.example.merchandisecontrolsplitview.data.PreparedManifestActivationTest",
+          "name": "stagingChangedAfterComparisonCannotPublish"
+        },
+        {
+          "classname": "com.example.merchandisecontrolsplitview.data.RecoveryEntityIdCompatibilityTest",
+          "name": "everyAsciiSubstitutionVersionVariantAndSeparatorMatchesTheRecoveryContract"
         }
       ],
-      "total": 1875,
-      "class_count": 115,
+      "total": 1909,
+      "class_count": 118,
       "allowed_skips": [
         {
           "classname": "com.example.merchandisecontrolsplitview.data.DefaultInventoryRepositoryTest",
