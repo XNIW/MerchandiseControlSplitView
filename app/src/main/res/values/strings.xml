@@ -675,6 +675,7 @@
     <string name="catalog_cloud_state_device_blocked">Accesso cloud bloccato per questo dispositivo</string>
     <string name="catalog_cloud_state_config_problem">Configurazione cloud da verificare</string>
     <string name="catalog_cloud_state_prices_incomplete">Catalogo aggiornato; i prezzi verranno ritentati automaticamente.</string>
+    <string name="catalog_cloud_previous_price_warning">Segnalazione precedente (%1$s) · %2$s</string>
     <string name="catalog_cloud_state_sessions_incomplete">Catalogo aggiornato; le sessioni verranno ritentate automaticamente.</string>
     <string name="catalog_cloud_state_offline">Connessione assente o instabile</string>
     <string name="catalog_cloud_state_sign_in_required">Accedi per attivare la sincronizzazione automatica</string>

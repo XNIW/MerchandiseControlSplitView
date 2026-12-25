@@ -85,6 +85,33 @@ sealed interface ProductEditorOperationState {
     data class Failed(val message: String, val requiresReview: Boolean = false) : ProductEditorOperationState
 }
 
+/** Raw form values only. One in-memory entry, never a saved write or a new baseline. */
+internal data class ProductFormInput(
+    val barcode: String, val name: String, val secondName: String, val item: String,
+    val purchase: String, val retail: String, val quantity: String,
+    val supplier: Long?, val category: Long?, val showSecond: Boolean, val showItem: Boolean
+)
+
+internal class ProductFormMemory {
+    private data class Entry(val key: LocalBusinessPresentationKey, val product: Product, val input: ProductFormInput)
+    private var entry: Entry? = null
+
+    fun clear() { entry = null }
+
+    fun record(key: LocalBusinessPresentationKey, product: Product, input: ProductFormInput) {
+        if (product.id > 0) entry = Entry(key, product, input)
+    }
+
+    fun restore(key: LocalBusinessPresentationKey, product: Product): ProductFormInput? =
+        entry?.takeIf { it.key == key && it.product == product }?.input
+
+    // A provisional selection has no qualified key. Only the original
+    // presentation can use the entry before a replacement is confirmed.
+    fun admit(key: LocalBusinessPresentationKey) {
+        if (entry?.key != key) clear()
+    }
+}
+
 internal data class DraftProductConflictReviewState(
     val sessionId: Long,
     val baseline: Product,
@@ -387,6 +414,24 @@ class DatabaseViewModel(
     val selectedHubTab: StateFlow<DatabaseHubTab> = _selectedHubTab.asStateFlow()
     private val _productEditorTarget = MutableStateFlow<Product?>(null)
     private var productEditorBaseline: Product? = null
+    private val formMemory = ProductFormMemory()
+    private var editorKey: LocalBusinessPresentationKey? = null
+
+    private fun currentFormKey(session: Long, product: Product): LocalBusinessPresentationKey? {
+        if (product.id <= 0L || _productEditorSessionId.value != session ||
+            _productEditorTarget.value != product || productEditorBaseline != product ||
+            _productEditorOperationState.value == ProductEditorOperationState.Saved) return null
+        val gate = localReadGate.snapshot()
+        return editorKey?.takeIf { gate.allowed && gate.writeStamp != null && gate.key == it }
+    }
+
+    internal fun formInput(session: Long, product: Product): ProductFormInput? =
+        currentFormKey(session, product)?.let { formMemory.restore(it, product) }
+
+    internal fun recordFormInput(session: Long, product: Product, input: ProductFormInput) {
+        currentFormKey(session, product)?.let { formMemory.record(it, product, input) }
+    }
+
     private val _draftProductConflictReview = MutableStateFlow<DraftProductConflictReviewState?>(null)
     internal val draftProductConflictReview = _draftProductConflictReview.asStateFlow()
     private var draftProductReviewJob: Job? = null
@@ -477,6 +522,15 @@ class DatabaseViewModel(
             }.collect { current ->
                 val old = previous
                 previous = current
+                val auth = merchandiseApplication.authManager.state.value
+                val shop = merchandiseApplication.shopContextRepository.state.value
+                if (auth is AuthState.SignedOut || auth is AuthState.ErrorRecoverable ||
+                    (old != null && old.identity != current.identity) ||
+                    (!shop.isLoading && !shop.localAccessAllowed && shop.ownerUserId != null)) {
+                    formMemory.clear()
+                } else if (current.admitted) {
+                    localReadGate.snapshot().key?.let(formMemory::admit)
+                }
                 if (old == null || old == current) return@collect
                 if (old.identity != current.identity || old.owner != current.owner || old.shopId != current.shopId) {
                     _productDetailsOverrides.value = emptyMap()
@@ -706,6 +760,7 @@ class DatabaseViewModel(
         if (productEditorSaveJob?.isActive == true || _productEditorTarget.value != null) return
         clearStagedProductImage(deleteFile = true)
         productEditorBaseline = product
+        editorKey = localReadGate.snapshot().key
         productEditorLocalOwner = localEditorAuthorityObservation().owner
         _draftProductConflictReview.value = null
         _productEditorRemoteChanged.value = false
@@ -764,6 +819,7 @@ class DatabaseViewModel(
             productEditorSaveJob?.isActive == true) return
         val desired = com.example.merchandisecontrolsplitview.ui.screens.selectCatalogReviewFields(
             current, review.desired, selectedFields)
+        formMemory.clear()
         productEditorBaseline = current
         _productEditorTarget.value = desired
         _productEditorSessionId.value += 1L
@@ -943,6 +999,7 @@ class DatabaseViewModel(
         if (productEditorSaveJob?.isActive == true &&
             _productEditorOperationState.value != ProductEditorOperationState.Saved
         ) return
+        formMemory.clear()
         _productEditorTarget.value?.id?.takeIf { it > 0L }?.let(::closeProductImageEditor)
         _productEditorTarget.value?.id?.let { id -> _productDetailsOverrides.update { it - id } }
         _productEditorTarget.value = null
@@ -1726,6 +1783,7 @@ class DatabaseViewModel(
             if (!editorSessionCurrent(editorSession, product.id, editorGeneration, authority)) return@launch
             when (result) {
                 is ProductEditorSaveResult.Saved -> {
+                    formMemory.clear()
                     _productEditorOperationState.value = ProductEditorOperationState.Saved
                     if (staged != null) {
                         val persistedId = result.productId

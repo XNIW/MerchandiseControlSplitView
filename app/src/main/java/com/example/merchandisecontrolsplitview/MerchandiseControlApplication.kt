@@ -1076,6 +1076,20 @@ open class MerchandiseControlApplication : Application() {
                 val authState = authManager.state.value
                 val identity = authManager.localIdentity.value
                 if (authState is AuthState.SignedIn && !canStartOfflinePublication(identity)) {
+                    // A missing local identity cannot grant access. It must not
+                    // keep the old Room lease alive after the current shop has
+                    // already refused access, including on an offline reopen.
+                    if (!context.localAccessAllowed && !context.isLoading &&
+                        context.ownerUserId == authState.userId && shopContextRepository.state.value === context &&
+                        authManager.state.value === authState && authManager.localIdentity.value == null) {
+                        val tracker = catalogSyncStateTracker
+                        tracker.updateBusinessDataScopeState(tracker.businessDataScopeState.value.copy(
+                            status = Task126BusinessDataScopeStatus.ERROR_RECOVERABLE, localAccessScope = null,
+                            errorCode = "shop_context_unavailable", localWritesAllowed = false, localReadsAllowed = false))
+                        trace?.event("scope_unavailable", "local_access_disallowed")
+                        traceOutcome = "unavailable"
+                        return@withLocalProofAdmission
+                    }
                     trace?.event("scope_discarded", "local_identity_not_current")
                     traceOutcome = "discarded"
                     return@withLocalProofAdmission

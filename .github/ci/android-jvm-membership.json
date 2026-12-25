@@ -7118,6 +7118,10 @@
           "name": "storeEpochChangeDoesNotShowPreviousGenerationSuccessDate"
         },
         {
+          "classname": "com.example.merchandisecontrolsplitview.viewmodel.CatalogSyncViewModelTest",
+          "name": "automaticPriceEpisodeIsHistoricalOnlyAndCannotFollowAShopSwitch"
+        },
+        {
           "classname": "com.example.merchandisecontrolsplitview.viewmodel.DatabaseViewModelTest",
           "name": "139 restored auth preserves resolved scope through transient shop states"
         },
@@ -7763,6 +7767,10 @@
         },
         {
           "classname": "com.example.merchandisecontrolsplitview.viewmodel.LocalBusinessReadGateTest",
+          "name": "draftRestorationRequiresTheSamePresentationAndUnchangedOriginalRow"
+        },
+        {
+          "classname": "com.example.merchandisecontrolsplitview.viewmodel.LocalBusinessReadGateTest",
           "name": "manualHistoryInsertCannotCrossAuthorizationAbaOrLocalWithdrawal"
         },
         {
@@ -7918,7 +7926,7 @@
           "name": "everyAsciiSubstitutionVersionVariantAndSeparatorMatchesTheRecoveryContract"
         }
       ],
-      "total": 1909,
+      "total": 1911,
       "class_count": 118,
       "allowed_skips": [
         {

@@ -109,6 +109,8 @@ import com.example.merchandisecontrolsplitview.util.OptionalNumericInputStatus
 import com.example.merchandisecontrolsplitview.util.validateOptionalUserPriceInput
 import com.example.merchandisecontrolsplitview.util.validateProductStockInput
 import com.example.merchandisecontrolsplitview.viewmodel.DatabaseViewModel
+import com.example.merchandisecontrolsplitview.viewmodel.ProductFormInput
+import androidx.compose.runtime.SideEffect
 import com.example.merchandisecontrolsplitview.viewmodel.ProductImageUiKey
 import com.example.merchandisecontrolsplitview.viewmodel.ProductImageUiState
 import com.example.merchandisecontrolsplitview.viewmodel.ProductImageUiStatus
@@ -152,13 +154,14 @@ internal fun EditProductDialog(
     onDismiss: () -> Unit,
     onSave: suspend (Product) -> ProductEditorSaveResult
 ) {
-    var barcode by rememberSaveable(sessionId) { mutableStateOf(product.barcode) }
-    var productName by rememberSaveable(sessionId) { mutableStateOf(product.productName ?: "") }
-    var secondProductName by rememberSaveable(sessionId) { mutableStateOf(product.secondProductName ?: "") }
-    var itemNumber by rememberSaveable(sessionId) { mutableStateOf(product.itemNumber ?: "") }
-    var purchasePrice by rememberSaveable(sessionId) { mutableStateOf(formatClPriceInput(product.purchasePrice)) }
-    var retailPrice by rememberSaveable(sessionId) { mutableStateOf(formatClPriceInput(product.retailPrice)) }
-    var stockQuantity by rememberSaveable(sessionId) { mutableStateOf(formatClQuantityInput(product.stockQuantity)) }
+    val restored = remember(viewModel, sessionId, product) { viewModel.formInput(sessionId, product) }
+    var barcode by rememberSaveable(sessionId) { mutableStateOf(restored?.barcode ?: product.barcode) }
+    var productName by rememberSaveable(sessionId) { mutableStateOf(restored?.name ?: product.productName ?: "") }
+    var secondProductName by rememberSaveable(sessionId) { mutableStateOf(restored?.secondName ?: product.secondProductName ?: "") }
+    var itemNumber by rememberSaveable(sessionId) { mutableStateOf(restored?.item ?: product.itemNumber ?: "") }
+    var purchasePrice by rememberSaveable(sessionId) { mutableStateOf(restored?.purchase ?: formatClPriceInput(product.purchasePrice)) }
+    var retailPrice by rememberSaveable(sessionId) { mutableStateOf(restored?.retail ?: formatClPriceInput(product.retailPrice)) }
+    var stockQuantity by rememberSaveable(sessionId) { mutableStateOf(restored?.quantity ?: formatClQuantityInput(product.stockQuantity)) }
 
     var barcodeError by rememberSaveable(sessionId) { mutableStateOf<String?>(null) }
     var productNameError by rememberSaveable(sessionId) { mutableStateOf<String?>(null) }
@@ -204,8 +207,8 @@ internal fun EditProductDialog(
             OptionalNumericInputStatus.VALID -> null
         }
 
-    var showSecondNameField by rememberSaveable(sessionId) { mutableStateOf(!product.secondProductName.isNullOrBlank()) }
-    var showItemNumberField by rememberSaveable(sessionId) { mutableStateOf(!product.itemNumber.isNullOrBlank()) }
+    var showSecondNameField by rememberSaveable(sessionId) { mutableStateOf(restored?.showSecond ?: !product.secondProductName.isNullOrBlank()) }
+    var showItemNumberField by rememberSaveable(sessionId) { mutableStateOf(restored?.showItem ?: !product.itemNumber.isNullOrBlank()) }
 
     val (purchaseSeries, retailSeries) = rememberPriceSeries(viewModel, product.id, enablePriceHistory)
 
@@ -385,7 +388,7 @@ internal fun EditProductDialog(
         }
     }
 
-    var supplierId by rememberSaveable(sessionId) { mutableStateOf(product.supplierId) }
+    var supplierId by rememberSaveable(sessionId) { mutableStateOf(if (restored != null) restored.supplier else product.supplierId) }
     val noSupplierText = stringResource(R.string.no_supplier)
     var supplierName by rememberSaveable(sessionId) { mutableStateOf(noSupplierText) }
     var showSupplierSelectionDialog by rememberSaveable(sessionId) { mutableStateOf(false) }
@@ -399,7 +402,7 @@ internal fun EditProductDialog(
         }
     }
 
-    var categoryId by rememberSaveable(sessionId) { mutableStateOf(product.categoryId) }
+    var categoryId by rememberSaveable(sessionId) { mutableStateOf(if (restored != null) restored.category else product.categoryId) }
     val noCategoryText = stringResource(R.string.no_category)
     var categoryName by rememberSaveable(sessionId) { mutableStateOf(noCategoryText) }
     var showCategorySelectionDialog by rememberSaveable(sessionId) { mutableStateOf(false) }
@@ -410,6 +413,14 @@ internal fun EditProductDialog(
         } else {
             noCategoryText
         }
+    }
+
+    // Keep an unfinished form when a provisional shop switch unmounts
+    // this route. Never retain a dialog, bitmap, file, action or write token.
+    if (product.id > 0L) {
+        val input = ProductFormInput(barcode, productName, secondProductName, itemNumber,
+            purchasePrice, retailPrice, stockQuantity, supplierId, categoryId, showSecondNameField, showItemNumberField)
+        SideEffect { viewModel.recordFormInput(sessionId, product, input) }
     }
 
     LaunchedEffect(editorOperation) {

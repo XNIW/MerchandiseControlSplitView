@@ -122,7 +122,9 @@ data class CatalogSyncOutcomeState(
     /** Process-local completion evidence; a diagnostic replay has no completion time. */
     val completedAtMs: Long? = null,
     /** The original admitted flight, never a scope captured after the work returned. */
-    val scopeSignal: Task126BusinessDataScopeSignalToken? = null
+    val scopeSignal: Task126BusinessDataScopeSignalToken? = null,
+    /** Most recent incomplete automatic price sync in this same admitted lease. */
+    val automaticPriceFailureAtMs: Long? = null
 )
 
 interface CatalogSyncProgressRepository {
@@ -340,12 +342,20 @@ class CatalogSyncStateTracker(
         val previousQualified = _lastQualifiedOutcome.value
         val qualified = !summary.manualFullSyncRequired &&
             summary.syncEventsSkippedDirtyLocal == 0 && !summary.syncEventsOrdinaryPending
+        val completed = if (qualified) syncOutcomeNowMs().takeIf { it > 0L } else null
         val outcome = CatalogSyncOutcomeState(
             ownerUserId = ownerUserId,
             source = source,
             summary = summary,
-            completedAtMs = if (qualified) syncOutcomeNowMs().takeIf { it > 0L } else null,
-            scopeSignal = signal
+            completedAtMs = completed,
+            scopeSignal = signal,
+            automaticPriceFailureAtMs = when {
+                completed == null -> null
+                source == CatalogSyncFlightOwner.AUTO_PUSH && summary.priceSyncFailed -> completed
+                previousQualified?.ownerUserId == ownerUserId && previousQualified.scopeSignal?.lease == lease ->
+                    previousQualified.automaticPriceFailureAtMs
+                else -> null
+            }
         )
         if (!isCurrentBusinessDataScopeSignal(signal)) return false
         if (outcome.completedAtMs != null &&

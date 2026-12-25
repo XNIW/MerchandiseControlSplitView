@@ -1,5 +1,6 @@
 package com.example.merchandisecontrolsplitview.ui.navigation
 
+import androidx.activity.compose.LocalActivityResultRegistryOwner
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -63,7 +64,9 @@ class Task144ScopeSwitchDeviceTest {
             val shops by fixture.shops.state.collectAsState()
             val business by fixture.tracker.businessDataScopeState.collectAsState()
             val progress by fixture.tracker.state.collectAsState()
+            val resultOwner = checkNotNull(LocalActivityResultRegistryOwner.current)
             CompositionLocalProvider(LocalContext provides fixture.app,
+                LocalActivityResultRegistryOwner provides resultOwner,
                 LocalViewModelStoreOwner provides fixture.viewModelOwner) {
                 MerchandiseControlTheme {
                     AppNavGraphContent(fixture.app, fixture.excelVM, fixture.databaseVM,
@@ -91,8 +94,12 @@ class Task144ScopeSwitchDeviceTest {
         assertEquals(NativeAckContract.BARCODE, fixture.databaseVM.productEditorTarget.value?.barcode)
     }
     private fun awaitMismatchDialog(fixture: ScopeSwitchFixture) {
-        // Root tabs show the blocked placeholder; its real action opens production Options.
-        compose.onNodeWithTag("root-business-placeholder").assertIsDisplayed()
+        // The safe file picker remains usable. Check the actual protected
+        // Database route and its Details action before entering Options.
+        compose.onNodeWithTag("root-tab-databaseScreen").performClick().assertIsSelected()
+        compose.onNodeWithTag("route-context-${Screen.Database.route}").assertIsDisplayed()
+        compose.onAllNodesWithTag("task141.edit.dialog-root").assertCountEquals(0)
+        compose.onAllNodesWithTag("product-editor-name").assertCountEquals(0)
         compose.onNodeWithText(fixture.app.getString(R.string.business_scope_review_details)).performClick()
         compose.onNodeWithTag("root-tab-optionsScreen").assertIsSelected()
         val title = fixture.app.getString(R.string.business_scope_mismatch_choice_title)
@@ -134,7 +141,7 @@ class Task144ScopeSwitchDeviceTest {
         if (primary == null) failure?.let { throw it }
     }
 
-    @Test fun priorScopeDraftRemainsIsolatedAndRestorableBeforeReplacement() = runBlocking {
+    @Test fun priorScopeDraftRemainsIsolatedAndRestorableBeforeReplacement(): Unit = runBlocking {
         withTimeout(150_000) {
             content()
             var active: ScopeSwitchFixture? = null

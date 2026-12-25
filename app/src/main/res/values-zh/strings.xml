@@ -648,6 +648,7 @@
     <string name="catalog_cloud_state_device_blocked">此设备的云端访问已被阻止</string>
     <string name="catalog_cloud_state_config_problem">需要检查云端配置</string>
     <string name="catalog_cloud_state_prices_incomplete">目录已更新；价格会自动重试。</string>
+    <string name="catalog_cloud_previous_price_warning">此前的提醒（%1$s）· %2$s</string>
     <string name="catalog_cloud_state_sessions_incomplete">目录已更新；会话会自动重试。</string>
     <string name="catalog_cloud_state_offline">网络不可用或不稳定</string>
     <string name="catalog_cloud_state_sign_in_required">登录以启用自动同步</string>

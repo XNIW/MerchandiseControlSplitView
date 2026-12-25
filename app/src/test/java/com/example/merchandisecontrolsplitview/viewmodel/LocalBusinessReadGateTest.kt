@@ -36,6 +36,25 @@ class LocalBusinessReadGateTest {
     private fun paused(key: LocalBusinessPresentationKey? = this.key) =
         LocalBusinessReadSnapshot(key, Task126BusinessDataScopeState.checking(), null, false)
 
+    @Test fun draftRestorationRequiresTheSamePresentationAndUnchangedOriginalRow() {
+        val memory = ProductFormMemory()
+        val p = Product(id = 7L, barcode = "00007", productName = "Original", supplierId = 3L)
+        val input = ProductFormInput("00007", "Draft", "", "", "", "1.650", "4,125", null, 2L, false, false)
+        memory.record(key, p, input)
+        for (different in listOf(key.copy(owner = "other"), key.copy(store = "shop:b"), key.copy(authGeneration = 2L),
+            key.copy(localStore = "other"), key.copy(epoch = 2))) {
+            assertNull(memory.restore(different, p))
+        }
+        assertNull(memory.restore(key, p.copy(id = 8L)))
+        assertNull(memory.restore(key, p.copy(retailPrice = 1750.0)))
+        assertEquals(input, memory.restore(key, p.copy()))
+        memory.admit(key.copy(store = "shop:b"))
+        assertNull(memory.restore(key, p))
+        memory.record(key, p, input)
+        memory.clear()
+        assertNull(memory.restore(key, p))
+    }
+
     @Test fun coldDeniedConsumerDoesNotConstructOrSubscribeToDaoFlow() = runTest {
         val state = MutableStateFlow(paused())
         val gate = LocalBusinessReadGate(state)

@@ -727,6 +727,45 @@ class CatalogSyncViewModelTest {
     }
 
     @Test
+    fun automaticPriceEpisodeIsHistoricalOnlyAndCannotFollowAShopSwitch() = runTest {
+        val shop = dateOutcomeShop()
+        val tracker = CatalogSyncStateTracker(Task126BusinessDataScopeState.ready(task126ActiveOwnerStoreScope(OWNER_VM_021, shop)))
+        var now = DATE_OUTCOME_T0_VM_144
+        tracker.syncOutcomeNowMs = { now }
+        tracker.publishThroughDateFlight(OWNER_VM_021, shop, dateCompletedSummary().copy(priceSyncFailed = true),
+            CatalogSyncFlightOwner.AUTO_PUSH)
+        now += 60_000L
+        tracker.publishThroughDateFlight(OWNER_VM_021, shop, dateCompletedSummary(), CatalogSyncFlightOwner.AUTO_PUSH)
+        val auth = MutableStateFlow<AuthState>(AuthState.SignedIn(OWNER_VM_021, "date-prices@example.test"))
+        val shops = MutableStateFlow(ShopContext(OWNER_VM_021, emptyList(), shop))
+        val viewModel = dateOutcomeViewModel(dateOutcomeRepository(), tracker, auth, shops) { now }
+        val store = ViewModelStore().apply { put("catalog", viewModel) }
+        val ui = launch { viewModel.uiState.collect {} }
+        val local = launch { viewModel.localDatabaseStatusUi.collect {} }
+        val message = app.getString(R.string.catalog_cloud_state_prices_incomplete)
+        try {
+            advanceUntilIdle()
+            assertEquals(now, recordedSuccessDate(viewModel))
+            assertEquals(DATE_OUTCOME_T0_VM_144, tracker.lastQualifiedOutcome.value?.automaticPriceFailureAtMs)
+            assertFalse(viewModel.uiState.value.primaryMessage == message)
+            assertTrue(viewModel.uiState.value.catalogDetail.orEmpty().contains(message))
+            val other = dateOutcomeShop("00000000-0000-4000-8000-000000000247")
+            for (current in listOf(other, shop)) {
+                shops.value = ShopContext(OWNER_VM_021, emptyList(), current)
+                tracker.updateBusinessDataScopeState(Task126BusinessDataScopeState.ready(task126ActiveOwnerStoreScope(OWNER_VM_021, current)))
+                now += 60_000L
+                tracker.publishThroughDateFlight(OWNER_VM_021, current, dateCompletedSummary(), CatalogSyncFlightOwner.AUTO_PUSH)
+                advanceUntilIdle()
+                assertEquals(now, recordedSuccessDate(viewModel))
+                assertNull(tracker.lastQualifiedOutcome.value?.automaticPriceFailureAtMs)
+                assertFalse(viewModel.uiState.value.catalogDetail.orEmpty().contains(message))
+            }
+        } finally {
+            ui.cancel(); local.cancel(); store.clear()
+        }
+    }
+
+    @Test
     fun diagnosticSummaryWithoutOriginalFlightDoesNotInventCompletionProof() = runTest {
         val repository = dateOutcomeRepository()
         val shop = dateOutcomeShop()

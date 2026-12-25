@@ -1007,6 +1007,16 @@ class CatalogSyncViewModel(
             }
         }
         successAt?.let { parts.add(str(R.string.catalog_cloud_last_ok, formatTime(it))) }
+        // Show a prior price warning as history, never as the current
+        // result. The application tracker survives an Options remount.
+        val qualified = lastQualifiedOutcome
+        val episode = qualified?.automaticPriceFailureAtMs
+        if (episode != null && successAt != null && qualified.completedAtMs == successAt &&
+            !qualified.summary.priceSyncFailed && lastSummary?.priceSyncFailed == false &&
+            qualified.scopeSignal?.let { syncStateTracker?.isCurrentBusinessDataScopeSignal(it) } == true) {
+            parts.add(str(R.string.catalog_cloud_previous_price_warning, formatTime(episode),
+                str(R.string.catalog_cloud_state_prices_incomplete)))
+        }
         lastSummary?.let { s ->
             val hasPriceStats = s.pushedProductPrices > 0 || s.pulledProductPrices > 0 ||
                 s.deferredProductPricesNoProductRef > 0
