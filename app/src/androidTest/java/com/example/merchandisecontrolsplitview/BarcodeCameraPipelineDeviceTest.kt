@@ -63,7 +63,7 @@ class BarcodeCameraPipelineDeviceTest {
         ActivityScenario.launch(MainActivity::class.java).use {
             compose.onNodeWithTag("root-tab-databaseScreen").performClick()
             compose.onNodeWithContentDescription(context.getString(R.string.scan_barcode)).performClick()
-            waitForEditor(barcode)
+            waitForEditor(barcode, missing = true)
             dismissEditor(barcode)
         }
         assertNull(runBlocking { dao.findByBarcode(barcode) })
@@ -105,7 +105,7 @@ class BarcodeCameraPipelineDeviceTest {
                         assertTrue(!onMain { scanner.activity.isFinishing })
                     }
                     val callback = probe.supply(frame)
-                    waitForEditor(testCase.barcode)
+                    waitForEditor(testCase.barcode, missing = testCase.name == null)
                     testCase.name?.let { compose.onNode(hasSetTextAction() and hasText(it)).assertExists() }
                     assertEquals(testCase.barcode, probe.success.awaitValue().text)
                     assertEquals(testCase.format, probe.success.awaitValue().barcodeFormat)
@@ -135,8 +135,22 @@ class BarcodeCameraPipelineDeviceTest {
         check(network.getNetworkCapabilities(network.activeNetwork)?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) != true)
     }
 
-    private fun waitForEditor(barcode: String) = compose.waitUntil(7_500) {
-        compose.onAllNodes(hasSetTextAction() and hasText(barcode)).fetchSemanticsNodes().size == 1
+    private fun waitForEditor(barcode: String, missing: Boolean) {
+        val message = context.getString(R.string.catalog_missing_offline)
+        var confirmed = false
+        compose.waitUntil(7_500) {
+            val editors = compose.onAllNodes(hasSetTextAction() and hasText(barcode)).fetchSemanticsNodes()
+            if (missing && !confirmed) {
+                // A local miss must not open a new record before explicit confirmation.
+                check(editors.isEmpty())
+                if (compose.onAllNodes(hasText(message)).fetchSemanticsNodes().size == 1) {
+                    compose.onNodeWithText(context.getString(R.string.add_product)).performClick()
+                    confirmed = true
+                }
+                false
+            } else editors.size == 1
+        }
+        assertEquals(missing, confirmed)
     }
 
     private fun dismissEditor(barcode: String) {

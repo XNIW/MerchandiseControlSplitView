@@ -761,6 +761,7 @@ class LocalAvailabilityRootDeviceTest {
             repository.resolveBusinessDataScope(ownerScope())
         }
         assertTrue(business.allowsLocalOperations)
+        val app = isolatedRoot(context, db, CatalogSyncStateTracker(business), repository).app
         lateinit var databaseVM: DatabaseViewModel
         lateinit var excelVM: ExcelViewModel
         compose.runOnUiThread {
@@ -879,6 +880,7 @@ class LocalAvailabilityRootDeviceTest {
             repository.resolveBusinessDataScope(ownerScope())
         }
         assertTrue(business.allowsLocalOperations)
+        val app = isolatedRoot(context, db, CatalogSyncStateTracker(business), repository).app
         lateinit var databaseVM: DatabaseViewModel
         lateinit var excelVM: ExcelViewModel
         compose.runOnUiThread {
@@ -1023,6 +1025,7 @@ class LocalAvailabilityRootDeviceTest {
             repository.resolveBusinessDataScope(ownerScope())
         }
         assertTrue(business.allowsLocalOperations)
+        val app = isolatedRoot(context, db, CatalogSyncStateTracker(business), repository).app
         lateinit var databaseVM: DatabaseViewModel
         lateinit var excelVM: ExcelViewModel
         compose.runOnUiThread {
@@ -1173,7 +1176,20 @@ class LocalAvailabilityRootDeviceTest {
         val tracker = CatalogSyncStateTracker(runBlocking { DefaultInventoryRepository(db).resolveBusinessDataScope(ownerScope()) })
         assertTrue(tracker.businessDataScopeState.value.allowsCloudSync)
         tracker.updateNetworkAvailability(true)
+        // A no-event probe precedes the full checkpoint. The same gap must
+        // be visible on its final marker, not hidden by EmptyRecoveryRemote.
         val ordinary = object : ShopSyncReadRemoteDataSource by empty {
+            override suspend fun eventPage(context: ShopSyncRpcContext, afterId: Long, limit: Int): Result<ShopSyncEventPage> {
+                val baseline = empty.checkpoint
+                assertEquals(baseline.syncEvents.maxId, afterId.toString())
+                assertEquals(baseline.syncEvents.maxId, context.expectedEventMaxId)
+                return Result.success(ShopSyncEventPage("shop-sync-event-page-v1", SHOP, baseline.scope,
+                    baseline.syncEvents.maxId, baseline.syncEvents.maxId, baseline.syncEvents.domainMaxIds,
+                    limit, emptyList(), null, false))
+            }
+            override suspend fun convergenceMarker(context: ShopSyncRpcContext): Result<ShopSyncConvergenceMarker> =
+                empty.convergenceMarker(context).map { it.copy(serverNoWorkEligible = false,
+                    syncEvents = it.syncEvents.copy(requiresFullRecovery = true)) }
             override suspend fun checkpoint(context: ShopSyncRpcContext): Result<ShopSyncRecoveryCheckpoint> =
                 empty.checkpoint(context).map { it.copy(syncEvents = it.syncEvents.copy(requiresFullRecovery = true)) }
         }
@@ -1211,12 +1227,14 @@ class LocalAvailabilityRootDeviceTest {
             }
         }
         var recovery: Deferred<ShopSyncRecoveryResult>? = null
-        auto = CatalogAutoSyncCoordinator(repository, RootCatalogRemote(), RootPriceRemote(),
+        val trace = java.util.concurrent.ConcurrentLinkedQueue<String>()
+        auto = CatalogAutoSyncCoordinator(repository, RootCatalogRemote(), RootPriceRemote(), logger = { trace.add(it) },
             syncEventRemote = events,
             deviceAuthorization = ShopDeviceAuthorizationRepository(device, businessDataScopeRuntimeGuard = tracker),
             authFlow = MutableStateFlow<AuthState>(AuthState.SignedIn(OWNER, "root@example.invalid")),
             selectedShopProvider = ::shop, syncStateTracker = tracker, scope = scope, debounceMs = Long.MAX_VALUE,
             onRecoveryRequired = { recovery = scope.async { coordinator(db, repository, held, tracker).recover(OWNER, shop(), ownerScope()) } })
+        val app = isolatedRoot(context, db, tracker, repository).app
         lateinit var databaseVM: DatabaseViewModel
         lateinit var excelVM: ExcelViewModel
         compose.runOnUiThread {
@@ -1240,6 +1258,7 @@ class LocalAvailabilityRootDeviceTest {
         try {
             runBlocking {
                 if (push) auto!!.runPushCycle("local_commit") else auto!!.runSyncEventDrainCycle("root_held_recovery")
+                assertNotNull("Missing recovery request: $trace", recovery)
                 withTimeout(15_000) { entered.await() }
             }
             assertNotNull(runBlocking { db.syncRecoveryJournalDao().get() })
@@ -1398,12 +1417,14 @@ class LocalAvailabilityRootDeviceTest {
         }
         val language=mutableStateOf("it")
         compose.setContent {
+            val registryOwner = checkNotNull(LocalActivityResultRegistryOwner.current)
             val cfg=Configuration(context.resources.configuration).apply {
                 setLocales(LocaleList.forLanguageTags(language.value));fontScale=1.6f
             }
             val localized=context.createConfigurationContext(cfg)
             val density=LocalDensity.current.density
             CompositionLocalProvider(LocalContext provides localized,LocalConfiguration provides cfg,
+                LocalActivityResultRegistryOwner provides registryOwner,
                 LocalDensity provides Density(density,1.6f)) {
                 MerchandiseControlTheme(darkTheme=false) {
                     AppNavGraphContent(app,excelVM,databaseVM,true,
