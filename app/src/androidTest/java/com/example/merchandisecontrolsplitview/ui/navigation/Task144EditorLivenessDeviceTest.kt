@@ -8,6 +8,7 @@ import android.util.Log
 import android.view.View
 import android.view.WindowInsets
 import android.view.inspector.WindowInspector
+import androidx.activity.compose.LocalActivityResultRegistryOwner
 import androidx.compose.runtime.*
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.platform.LocalContext
@@ -67,7 +68,7 @@ class Task144EditorLivenessDeviceTest {
             check(instrumentation.targetContext.applicationContext.javaClass == Application::class.java)
             check(android.os.Build.VERSION.SDK_INT >= 30)
             val args = InstrumentationRegistry.getArguments()
-            check(args.getString("class") == javaClass.name + "#tenMinutesOfEditingAndQuietGapKeepOrdinaryIndependentPollLive")
+            check(args.getString("class") == Task144EditorLivenessDeviceTest::class.java.name + "#tenMinutesOfEditingAndQuietGapKeepOrdinaryIndependentPollLive")
             check(args.getString("editorLivenessProtocol") == EditorLivenessContract.PROTOCOL)
             check(args.getString("editorLivenessDurationMs") == EditorLivenessContract.EDITING_MS.toString())
             val context = ScopeSwitchContext(instrumentation.targetContext,
@@ -85,7 +86,12 @@ class Task144EditorLivenessDeviceTest {
                     val business by f.tracker.businessDataScopeState.collectAsState()
                     val progress by f.tracker.state.collectAsState()
                     activityView.set(LocalView.current)
-                    CompositionLocalProvider(LocalContext provides f.app, LocalViewModelStoreOwner provides f.viewModelOwner) {
+                    val activityResultRegistryOwner = checkNotNull(LocalActivityResultRegistryOwner.current)
+                    CompositionLocalProvider(
+                        LocalContext provides f.app,
+                        LocalViewModelStoreOwner provides f.viewModelOwner,
+                        LocalActivityResultRegistryOwner provides activityResultRegistryOwner
+                    ) {
                         MerchandiseControlTheme {
                             AppNavGraphContent(f.app, f.excelVM, f.databaseVM, true, auth, progress, shops,
                                 business, localIdentity = identity,
