@@ -57,6 +57,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
@@ -217,7 +218,10 @@ internal fun EditProductDialog(
     val lastRetail = retailSeries.getOrNull(0)?.price
     val prevRetail = retailSeries.getOrNull(1)?.price
     var showPriceHistorySheet by rememberSaveable(sessionId) { mutableStateOf(false) }
-    val routeVisible = com.example.merchandisecontrolsplitview.ui.LocalBusinessRouteVisible.current
+    // Disposing the old dialog can report a collapsed selection and a focus
+    // loss after the route has been suspended. Its callbacks must read the
+    // current visibility, not the value captured when that window was built.
+    val routeVisible by rememberUpdatedState(com.example.merchandisecontrolsplitview.ui.LocalBusinessRouteVisible.current)
     val editorScrollState = rememberScrollState()
     val editorFocusRequesters = remember(sessionId) {
         listOf("barcode", "productName", "secondProductName", "itemNumber", "purchasePrice", "retailPrice", "stockQuantity")
@@ -694,6 +698,7 @@ internal fun EditProductDialog(
                     OutlinedTextField(
                         value = retainedFieldValue("barcode", barcode),
                         onValueChange = { changedValue ->
+                            if (!routeVisible) return@OutlinedTextField
                             editorFieldSelections["barcode"] = changedValue
                             val it = changedValue.text; barcode = it; validate() },
                         label = { Text(stringResource(R.string.barcode_label)) },
@@ -723,6 +728,7 @@ internal fun EditProductDialog(
                     OutlinedTextField(
                         value = retainedFieldValue("productName", productName),
                         onValueChange = { changedValue ->
+                            if (!routeVisible) return@OutlinedTextField
                             editorFieldSelections["productName"] = changedValue
                             val it = changedValue.text; productName = it; validate() },
                         label = { Text(stringResource(R.string.product_name_label)) },
@@ -735,6 +741,7 @@ internal fun EditProductDialog(
                     )
                     if (showSecondNameField) {
                         OutlinedTextField(value = retainedFieldValue("secondProductName", secondProductName), onValueChange = { changedValue ->
+                            if (!routeVisible) return@OutlinedTextField
                             editorFieldSelections["secondProductName"] = changedValue
                             val it = changedValue.text; secondProductName = it; validate() }, label = { Text(stringResource(R.string.second_product_name_label)) }, modifier = Modifier.focusRequester(editorFocusRequesters.getValue("secondProductName"))
                             .onFocusChanged { if (it.isFocused) lastFocusedEditorField = "secondProductName" }.fillMaxWidth())
@@ -750,6 +757,7 @@ internal fun EditProductDialog(
                     OutlinedTextField(
                         value = retainedFieldValue("purchasePrice", purchasePrice),
                         onValueChange = { changedValue ->
+                            if (!routeVisible) return@OutlinedTextField
                             editorFieldSelections["purchasePrice"] = changedValue
                             val it = changedValue.text;
                             purchasePrice = it
@@ -784,6 +792,7 @@ internal fun EditProductDialog(
                     OutlinedTextField(
                         value = retailPriceTf,
                         onValueChange = { tf ->
+                            if (!routeVisible) return@OutlinedTextField
                             retailPriceTf = tf
                             retailPrice = tf.text
                             validate()
@@ -836,7 +845,8 @@ internal fun EditProductDialog(
                         OutlinedTextField(
                             value = retainedFieldValue("itemNumber", itemNumber),
                             onValueChange = { changedValue ->
-                            editorFieldSelections["itemNumber"] = changedValue
+                                if (!routeVisible) return@OutlinedTextField
+                                editorFieldSelections["itemNumber"] = changedValue
                             val it = changedValue.text; itemNumber = it },
                             label = { CompactFieldLabel(R.string.item_code_label) },
                             modifier = Modifier.focusRequester(editorFocusRequesters.getValue("itemNumber"))
@@ -847,7 +857,8 @@ internal fun EditProductDialog(
                         OutlinedTextField(
                             value = retainedFieldValue("stockQuantity", stockQuantity),
                             onValueChange = { changedValue ->
-                            editorFieldSelections["stockQuantity"] = changedValue
+                                if (!routeVisible) return@OutlinedTextField
+                                editorFieldSelections["stockQuantity"] = changedValue
                             val it = changedValue.text;
                                 stockQuantity = it.filter { c -> c.isDigit() || c == '.' || c == ',' || c == '-' }
                                 if (stockQuantityError != null) {
@@ -880,6 +891,7 @@ internal fun EditProductDialog(
                     OutlinedTextField(
                         value = retainedFieldValue("stockQuantity", stockQuantity),
                         onValueChange = { changedValue ->
+                            if (!routeVisible) return@OutlinedTextField
                             editorFieldSelections["stockQuantity"] = changedValue
                             val it = changedValue.text;
                             stockQuantity = it.filter { c -> c.isDigit() || c == '.' || c == ',' || c == '-' }

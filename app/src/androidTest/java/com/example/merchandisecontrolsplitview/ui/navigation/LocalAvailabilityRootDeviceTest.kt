@@ -414,6 +414,8 @@ class LocalAvailabilityRootDeviceTest {
                     compose.onNodeWithTag("product-editor-name")
                         .performSemanticsAction(SemanticsActions.SetSelection) { check(it(3, 9, false)) }
                     input = hasTestTag("product-editor-name")
+                    assertEquals(androidx.compose.ui.text.TextRange(3, 9),
+                        compose.onNodeWithTag("product-editor-name").fetchSemanticsNode().config[SemanticsProperties.TextSelectionRange])
                 }
                 val originalEntry = excelVM.currentEntryStatus.value.third
                 val originalPreview = databaseVM.importAnalysisResult.value
@@ -469,6 +471,10 @@ class LocalAvailabilityRootDeviceTest {
                 compose.runOnIdle { liveTracker.updateBusinessDataScopeState(transient) }
                 input?.let { compose.onNode(it).assertIsFocused().assertTextContains(inputText); check(keyboardShown()) }
                 assertEquals(originalScroll, scrollValues())
+                if (editorWindow) {
+                    assertEquals(androidx.compose.ui.text.TextRange(3, 9),
+                        compose.onNodeWithTag("product-editor-name").fetchSemanticsNode().config[SemanticsProperties.TextSelectionRange])
+                }
                 witness("admitted-transient", transient)
                 val checking = business.copy(status = Task126BusinessDataScopeStatus.CHECKING,
                     localAccessScope = null, localReadsAllowed = false, localWritesAllowed = false)
@@ -633,7 +639,12 @@ class LocalAvailabilityRootDeviceTest {
                     // Explicit test watchdog, not the per-RPC transport deadline.
                     check(withTimeout(900_000L) { fixture.releaseHeldRecovery() } is ShopSyncRecoveryResult.Activated)
                 }
-                compose.onNodeWithTag("product-editor-name").assertTextEquals("T20 draft across cutover")
+                // Merged Material semantics also contain the localized label.
+                // Require both exact values, keeping the draft distinct from that label.
+                val nameField = compose.onNodeWithTag("product-editor-name").fetchSemanticsNode().config
+                assertEquals("T20 draft across cutover", nameField[SemanticsProperties.EditableText].text)
+                assertEquals(listOf(uiStrings.getString(R.string.product_name_label)),
+                    nameField[SemanticsProperties.Text].map { it.text })
                 check(ShopSyncRecoveryTestHooks.timingObservationError == null) { "Activation observation failed" }
                 val observed = timing.snapshot()
                 check(observed.error == null) { "Timing pairing failed: ${observed.error}" }
