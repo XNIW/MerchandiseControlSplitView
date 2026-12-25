@@ -2036,7 +2036,7 @@ internal class ShopSyncRecoveryCoordinator(
             }
             ShopSyncRecoveryTestHooks.phase("intent")
             overlay?.verifyPreservedIntent()
-            if (sameScope && !retain) appendBusinessResolutionTransfer(activeDb, accountId, previousResolutionBaseline, preservedResolutionEntries)
+            if (sameScope) appendBusinessResolutionTransfer(activeDb, accountId, previousResolutionBaseline, preservedResolutionEntries)
             overlay?.close()
             ShopSyncRecoveryTestHooks.phase("drop")
             sourceTables.asReversed().forEach { mainSql.execSQL("DROP TABLE `$it`") }

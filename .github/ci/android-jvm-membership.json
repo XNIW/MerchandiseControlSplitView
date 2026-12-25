@@ -7891,6 +7891,18 @@
         },
         {
           "classname": "com.example.merchandisecontrolsplitview.data.PreparedManifestActivationTest",
+          "name": "aChangeOutsideTheDeclaredMaskCannotBeRetained"
+        },
+        {
+          "classname": "com.example.merchandisecontrolsplitview.data.PreparedManifestActivationTest",
+          "name": "aDispatchOrAnUnprovenRevisionRequiresOverlay"
+        },
+        {
+          "classname": "com.example.merchandisecontrolsplitview.data.PreparedManifestActivationTest",
+          "name": "changedStagedPriceInvalidatesTheUnsentBaseEvenIfFingerprintLooksUnchanged"
+        },
+        {
+          "classname": "com.example.merchandisecontrolsplitview.data.PreparedManifestActivationTest",
           "name": "changedStagingOrPhysicalDataAtSameCountIsRejected"
         },
         {
@@ -7919,14 +7931,22 @@
         },
         {
           "classname": "com.example.merchandisecontrolsplitview.data.PreparedManifestActivationTest",
+          "name": "missingProvenanceCannotRetainADirtyProduct"
+        },
+        {
+          "classname": "com.example.merchandisecontrolsplitview.data.PreparedManifestActivationTest",
           "name": "stagingChangedAfterComparisonCannotPublish"
+        },
+        {
+          "classname": "com.example.merchandisecontrolsplitview.data.PreparedManifestActivationTest",
+          "name": "undispatchedPriceCanBeKeptUntilACompetingRevisionArrives"
         },
         {
           "classname": "com.example.merchandisecontrolsplitview.data.RecoveryEntityIdCompatibilityTest",
           "name": "everyAsciiSubstitutionVersionVariantAndSeparatorMatchesTheRecoveryContract"
         }
       ],
-      "total": 1911,
+      "total": 1916,
       "class_count": 118,
       "allowed_skips": [
         {

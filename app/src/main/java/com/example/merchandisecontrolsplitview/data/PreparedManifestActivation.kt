@@ -66,12 +66,11 @@ internal class PreparedManifestActivation(
         }
     }
 
-    // A non-empty outbox, including a retained decision, must still use
-    // the original overlay and its transfer/verification of local intent.
+    // Keep ownership checks constant per slice. The complete intent proof
+    // follows the last slice, under the same change fence as physical rows.
     private suspend fun ownsPreparation(): Boolean =
         db.syncRecoveryJournalDao().get() == journal &&
             db.syncRecoveryBaselineDao().get() == previous &&
-            !activeSql.exists("SELECT 1 FROM sync_event_outbox LIMIT 1") &&
             !activeSql.exists("SELECT 1 FROM pending_catalog_tombstones LIMIT 1")
 
     private suspend fun <T> batch(block: suspend () -> T): T {
@@ -134,7 +133,66 @@ internal class PreparedManifestActivation(
         }
     }
 
-    private suspend fun equalRows(spec: RecoveryTableSpec): Boolean {
+    // A bounded set of single, undispatched edit revisions can be left in
+    // place only if staging still contains their exact, versioned base.
+    // The full transaction validates ledger lineage and appends the transfer.
+    // Seals, decisions, additional edits and incomplete bases use the overlay.
+    private suspend fun pendingEdits(): Map<Long, Set<String>>? {
+        val owner = activeSql.query("SELECT ownerUserId FROM sync_event_outbox LIMIT 1").use {
+            if (!it.moveToFirst()) return emptyMap()
+            it.getString(0)
+        }
+        if (task126OwnerHash(owner) != previous.ownerHash ||
+            activeSql.exists("SELECT 1 FROM sync_event_outbox LIMIT 1 OFFSET 64") ||
+            activeSql.exists("""SELECT 1 FROM sync_event_outbox WHERE eventType<>? OR ownerUserId<>?
+                OR storeScope<>? OR length(CAST(metadataJson AS BLOB)) NOT BETWEEN 1 AND 16384 LIMIT 1""",
+                BUSINESS_RESOLUTION_EVENT, owner, previous.storeScope)) return null
+        val entries = readLocalBusinessEntries(db, owner, previous.storeScope)
+        if (entries.size != db.syncEventOutboxDao().countAll()) return null
+        val edits = mutableMapOf<Long, Set<String>>()
+        for (entry in entries) {
+            val record = BusinessResolutionLedger.decode(entry)
+            val intent = record.intent ?: return null
+            val base = intent.provenBase ?: return null
+            val id = record.productId ?: return null
+            if (id in edits || record.generationId != previous.generationId ||
+                record.scope.shop != previous.shopId || record.scope.device != previous.deviceId ||
+                record.kind != "intent_provenance" || intent.priorResolutionIds.isNotEmpty() ||
+                intent.dispatchOperationKeys.isNotEmpty() || intent.supersedesProvenanceId != null ||
+                intent.parentRevision + 1 != intent.revision || base.deletedAt != null) return null
+            val ref = db.productRemoteRefDao().getByProductId(id) ?: return null
+            val remoteRef = stage.productRemoteRefDao().getByProductId(id) ?: return null
+            val source = stage.productDao().getById(id) ?: return null
+            val local = db.productDao().getById(id) ?: return null
+            if (ref.remoteId != record.remoteId || ref.remoteUpdatedAt != base.updatedAt ||
+                ref.lastRemotePayloadFingerprint != fingerprintProductInbound(base) ||
+                ref.localChangeRevision != intent.revision || ref.lastSyncedLocalRevision != intent.parentRevision ||
+                ref.localChangedFields != intent.intendedFields.sorted().joinToString(",") ||
+                remoteRef.localChangeRevision != remoteRef.lastSyncedLocalRevision || remoteRef.localChangedFields != null ||
+                local != intent.desired.product()) return null
+            val fields = mutableSetOf<String>()
+            for (field in intent.intendedFields) {
+                val column = when (field) {
+                    "barcode" -> "barcode".takeIf { source.barcode == base.barcode }
+                    "productname" -> "productName".takeIf { source.productName == base.productName }
+                    "secondproductname" -> "secondProductName".takeIf { source.secondProductName == base.secondProductName }
+                    "itemnumber" -> "itemNumber".takeIf { source.itemNumber == base.itemNumber }
+                    "purchaseprice" -> "purchasePrice".takeIf { source.purchasePrice == base.purchasePrice }
+                    "retailprice" -> "retailPrice".takeIf { source.retailPrice == base.retailPrice }
+                    "stockquantity" -> "stockQuantity".takeIf { source.stockQuantity == base.stockQuantity }
+                    else -> null
+                } ?: return null
+                fields += column
+            }
+            edits[id] = fields
+        }
+        return edits
+    }
+
+    private suspend fun equalRows(spec: RecoveryTableSpec, edits: Map<Long, Set<String>>): Boolean {
+        val product = spec.table == "products"
+        val productRef = spec.table == "product_remote_refs"
+        val key = spec.columns.indexOf(if (productRef) "productId" else "id")
         val manifest = spec.table == "sync_recovery_manifest"
         // This column records the time a remote value actually replaced a
         // physical row. For an untouched row retain its existing, non-null time.
@@ -155,9 +213,21 @@ internal class PreparedManifestActivation(
                     if (rows++ % BATCH_ROWS == 0) coroutineContext.ensureActive()
                     if (!b.moveToNext()) return false
                     if (appliedColumn >= 0 && a.getInt(appliedColumn) != 1) return false
-                    if (revision >= 0 && (synced < 0 || a.isNull(revision) || a.isNull(synced) ||
-                            a.getLong(revision) != a.getLong(synced))) return false
-                    for (i in spec.columns.indices) if (!equalField(a, b, i)) return false
+                    val dirty = if ((product || productRef) && edits.isNotEmpty()) edits[a.getLong(key)] else null
+                    if (dirty != null && productRef) {
+                        // Only the pending revision and its mask may differ.
+                        // Both stores still have to agree on the synced revision,
+                        // reference identity, fingerprint and server timestamp.
+                        for (i in spec.columns.indices) {
+                            if (i != revision && spec.columns[i] != "localChangedFields" && !equalField(a, b, i)) return false
+                        }
+                    } else {
+                        if (revision >= 0 && (synced < 0 || a.isNull(revision) || a.isNull(synced) ||
+                                a.getLong(revision) != a.getLong(synced))) return false
+                        for (i in spec.columns.indices) {
+                            if (dirty?.contains(spec.columns[i]) != true && !equalField(a, b, i)) return false
+                        }
+                    }
                 }
                 return !b.moveToNext()
             }
@@ -187,8 +257,10 @@ internal class PreparedManifestActivation(
         ShopSyncRecoveryTestHooks.phase("prepare_compare")
         if (stage.syncRecoveryBaselineDao().get() != next ||
             stagedSql.exists("SELECT 1 FROM sync_recovery_manifest WHERE generationId<>? LIMIT 1", next.generationId)) return false
+        val edits = pendingEdits() ?: return false
+        if (edits.isNotEmpty()) ShopSyncRecoveryTestHooks.phase("verified_local_edits")
         for (spec in BUSINESS_COPY_ORDER + MANIFEST_TABLE) {
-            if (!equalRows(spec)) {
+            if (!equalRows(spec, edits)) {
                 if (ShopSyncRecoveryTestHooks.activationPhaseTiming != null) {
                     ShopSyncRecoveryTestHooks.phase("different_${spec.table}")
                 }

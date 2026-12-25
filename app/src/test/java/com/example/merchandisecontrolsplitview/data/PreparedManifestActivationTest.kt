@@ -28,8 +28,8 @@ class PreparedManifestActivationTest {
     private val stageName = "staging-${UUID.randomUUID()}.db"
     private lateinit var active: AppDatabase
     private lateinit var staging: AppDatabase
-    private val old = SyncRecoveryBaseline(generationId = "previous", ownerHash = "owner",
-        storeScope = "store", shopId = "shop", deviceId = "device", scopeKind = "shop",
+    private val old = SyncRecoveryBaseline(generationId = "previous", ownerHash = task126OwnerHash("owner"),
+        storeScope = "shop:shop", shopId = "shop", deviceId = "device", scopeKind = "shop",
         scopeKey = "shop", checkpointJson = "a", activatedAtMs = 1L)
     private val next = old.copy(generationId = "next", checkpointJson = "b", activatedAtMs = 2L)
     private val journal = SyncRecoveryJournal(ownerHash = old.ownerHash, storeScope = old.storeScope,
@@ -74,6 +74,63 @@ class PreparedManifestActivationTest {
         "SELECT count(*) FROM sync_recovery_manifest WHERE generationId=?", arrayOf(id)).use {
         check(it.moveToFirst())
         it.getInt(0)
+    }
+
+    private suspend fun edit(queued: Boolean = true, sent: Boolean = false) {
+        val scope = BusinessResolutionScope("owner", "shop:shop", "shop", "local", 1, 23, 1, "device")
+        val base = InventoryProductRow("remote", scope.owner, scope.shop, "0000123", productName = "test",
+            retailPrice = 1200.0, updatedAt = "2026-10-24T11:00:00.002123Z")
+        val clean = ProductRemoteRef(productId = 1, remoteId = base.id, lastRemoteAppliedAt = 1L,
+            lastRemotePayloadFingerprint = fingerprintProductInbound(base), remoteUpdatedAt = base.updatedAt)
+        staging.productRemoteRefDao().insert(clean)
+        active.productRemoteRefDao().insert(clean.copy(localChangeRevision = 1, localChangedFields = "retailprice"))
+        val desired = requireNotNull(active.productDao().getById(1)).copy(retailPrice = 1650.0)
+        active.productDao().update(desired)
+        val entry = BusinessResolutionRecord(kind = "intent_provenance", recordId = "pending", scope = scope,
+            generationId = old.generationId, checkpointDigest = "test", productId = 1, remoteId = base.id,
+            intent = CatalogIntentProvenance(1, 0, CatalogProductSnapshot.from(desired), listOf("retailprice"),
+                base, emptyList(), if (sent) listOf("business-write-v1:" + "a".repeat(64)) else emptyList()))
+        if (queued) active.syncEventOutboxDao().insert(BusinessResolutionLedger.entry(entry, 1L))
+    }
+
+    @Test
+    fun undispatchedPriceCanBeKeptUntilACompetingRevisionArrives() = runBlocking {
+        edit()
+        val proof = candidate()
+        assertTrue(proof.prepare())
+        active.withTransaction { assertTrue(proof.canPublish()) }
+        active.productRemoteRefDao().incrementLocalRevision(1)
+        active.withTransaction { assertFalse(proof.canPublish()) }
+        assertEquals(1650.0, active.productDao().getById(1)?.retailPrice)
+        assertEquals(1, active.syncEventOutboxDao().countAll())
+        assertEquals(old, active.syncRecoveryBaselineDao().get())
+    }
+
+    @Test
+    fun changedStagedPriceInvalidatesTheUnsentBaseEvenIfFingerprintLooksUnchanged() = runBlocking {
+        edit()
+        staging.openHelper.writableDatabase.execSQL("UPDATE products SET retailPrice=1750 WHERE id=1")
+        assertFalse(candidate().prepare())
+        assertEquals(1650.0, active.productDao().getById(1)?.retailPrice)
+    }
+
+    @Test
+    fun aChangeOutsideTheDeclaredMaskCannotBeRetained() = runBlocking {
+        edit()
+        staging.openHelper.writableDatabase.execSQL("UPDATE products SET productName='new' WHERE id=1")
+        assertFalse(candidate().prepare())
+    }
+
+    @Test
+    fun aDispatchOrAnUnprovenRevisionRequiresOverlay() = runBlocking {
+        edit(sent = true)
+        assertFalse(candidate().prepare())
+    }
+
+    @Test
+    fun missingProvenanceCannotRetainADirtyProduct() = runBlocking {
+        edit(queued = false)
+        assertFalse(candidate().prepare())
     }
 
     @Test

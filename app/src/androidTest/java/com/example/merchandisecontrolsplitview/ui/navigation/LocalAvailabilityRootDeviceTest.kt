@@ -658,6 +658,23 @@ class LocalAvailabilityRootDeviceTest {
                     put("timing_observation_error", ShopSyncRecoveryTestHooks.timingObservationError.orEmpty())
                     put("acceptance_boundary", "one real activation; no 30-sample p95 or frame-pause acceptance")
                 })
+                // The activation cannot retire, lose or acknowledge any of the
+                // 33 real edits. Read back their active generation and full intent.
+                runBlocking {
+                    val ledger = requireNotNull(loadBusinessResolutionSnapshot(db, fixture.owner, fixture.scope.storeId))
+                    assertEquals(33, ledger.intents.size)
+                    assertEquals(1, ledger.records.count { it.kind == "generation_transfer" })
+                    for (index in 1..33) {
+                        val code = "T20-${(1000 + index).toString().padStart(8, '0')}"
+                        val edited = requireNotNull(repository.findProductByBarcode(code))
+                        val ref = requireNotNull(db.productRemoteRefDao().getByProductId(edited.id))
+                        val intent = requireNotNull(ledger.intents.single { it.productId == edited.id }.intent)
+                        assertEquals("T20 UI recovery $index", edited.productName)
+                        assertEquals(edited, intent.desired.product())
+                        assertEquals(ref.localChangeRevision, intent.revision)
+                        check(ref.lastSyncedLocalRevision < intent.revision)
+                    }
+                }
                 check(unavailableMs <= 300.0) { "Cutover writer unavailable maximum exceeded: $unavailableMs ms" }
             }
         } catch (failure: Throwable) {
