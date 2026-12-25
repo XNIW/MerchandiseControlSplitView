@@ -6,6 +6,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assert
+import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.hasSetTextAction
@@ -114,6 +115,15 @@ class CatalogTextRealFlowsDeviceTest {
 
     @Test
     fun manualEntryDialogBlocksInvalidNumbersAndPreservesBlankFallbackSemantics() {
+        exerciseManualEntryDialog(prefill = false)
+    }
+
+    @Test
+    fun manualEntryAcceptsOneExistingCatalogProductWithoutChangingItsPrice() {
+        exerciseManualEntryDialog(prefill = true)
+    }
+
+    private fun exerciseManualEntryDialog(prefill: Boolean) {
         val db = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java)
             .allowMainThreadQueries()
             .build()
@@ -145,6 +155,17 @@ class CatalogTextRealFlowsDeviceTest {
                 "category",
             )
         )
+        val scanned = if (prefill) {
+            Product(
+                barcode = "000025020000",
+                productName = "Test",
+                purchasePrice = 900.0,
+                retailPrice = 1200.0,
+                stockQuantity = 3.125,
+            ).also { product ->
+                runBlocking { db.productDao().insert(product) }
+            }
+        } else null
         val showDialog = mutableStateOf(true)
 
         try {
@@ -156,8 +177,8 @@ class CatalogTextRealFlowsDeviceTest {
                             databaseViewModel = databaseViewModel,
                             rowIndexToEdit = null,
                             entryUid = 0L,
-                            initialBarcode = "MANUAL-ENTRY-001",
-                            productToPrefill = null,
+                            initialBarcode = scanned?.barcode ?: "MANUAL-ENTRY-001",
+                            productToPrefill = scanned,
                             onDismiss = { showDialog.value = false },
                             onScanNext = {},
                         )
@@ -165,6 +186,29 @@ class CatalogTextRealFlowsDeviceTest {
                 }
             }
             composeRule.waitForIdle()
+            if (scanned != null) {
+                // The scanner already resolved this product. Admission for the
+                // optional second lookup depends on the app's active account.
+                composeRule.onNodeWithTag("task141.manual.retail-price").assertTextContains("1200")
+                val confirm = composeRule.onNodeWithText(context.getString(R.string.confirm))
+                confirm.assertIsEnabled()
+                composeRule.runOnIdle {
+                    excelViewModel.excelData.add(listOf(scanned.barcode, "Test", "900", "1200", "1", ""))
+                }
+                confirm.assertIsNotEnabled()
+                composeRule.runOnIdle { excelViewModel.excelData.removeAt(1) }
+                composeRule.onNodeWithTag("task141.manual.quantity").performTextReplacement("-1")
+                confirm.assertIsNotEnabled()
+                composeRule.onNodeWithTag("task141.manual.quantity").performTextReplacement("2")
+                confirm.assertIsEnabled().performClick()
+                composeRule.waitUntil(timeoutMillis = 10_000) { excelViewModel.excelData.size == 2 }
+                val row = excelViewModel.excelData[1]
+                assertEquals(scanned.barcode, row[0])
+                assertEquals("1200", row[3])
+                assertEquals("2", row[4])
+                assertEquals(0, manualBarcodeIndex(excelViewModel.excelData, scanned.barcode))
+                return
+            }
             composeRule.onNodeWithTag("task141.manual.retail-price")
                 .performTextReplacement("100")
             composeRule.onNodeWithTag("task141.manual.purchase-price")

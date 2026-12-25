@@ -36,6 +36,36 @@ import kotlin.time.Duration.Companion.seconds
 /** Real SDK requests captured before DNS/connect; this does not replace TEST backend acceptance. */
 class SupabaseCatalogConditionalWriteTest {
     @Test
+    fun versionedArchiveRequiresExactlyOneMatchingTombstone() = runBlocking {
+        withFixture { fixture ->
+            val api = SupabaseCatalogRemoteDataSource(fixture.sdk)
+            val patch = CatalogTombstonePatch(PRODUCT, OWNER, SHOP, TOMBSTONE, TOMBSTONE, VERSION)
+            assertTrue(api.markProductTombstoned(patch).exceptionOrNull() is ProductArchiveUnconfirmed)
+            val request = fixture.requests.single()
+            assertEquals("eq.$VERSION", request.url.queryParameter("updated_at"))
+            assertEquals("eq.$OWNER", request.url.queryParameter("owner_user_id"))
+            assertEquals("eq.$SHOP", request.url.queryParameter("shop_id"))
+            assertEquals("is.null", request.url.queryParameter("deleted_at"))
+            fixture.response = Json.encodeToString(listOf(row()))
+            assertTrue(api.markProductTombstoned(patch).isFailure)
+            fixture.response = Json.encodeToString(listOf(row().copy(deletedAt = TOMBSTONE)))
+            assertTrue(api.markProductTombstoned(patch).isSuccess)
+            fixture.response = Json.encodeToString(listOf(row().copy(deletedAt = TOMBSTONE, shopId = FOREIGN)))
+            assertTrue(api.markProductTombstoned(patch).isFailure)
+        }
+    }
+
+    @Test
+    fun legacyProductArchiveCannotSilentlyRemoveANewerProduct() = runBlocking {
+        withFixture { fixture ->
+            val patch = CatalogTombstonePatch(PRODUCT, OWNER, SHOP, TOMBSTONE, TOMBSTONE)
+            val result = SupabaseCatalogRemoteDataSource(fixture.sdk).markProductTombstoned(patch)
+            assertTrue("missing revision", result.isFailure)
+            assertTrue("no unversioned product delete", fixture.requests.isEmpty())
+        }
+    }
+
+    @Test
     fun conditionalPatchKeepsLosslessVersionScopeAndExplicitNullWithoutUpsert() = runBlocking {
         withFixture { fixture ->
             val result = fixture.patch()

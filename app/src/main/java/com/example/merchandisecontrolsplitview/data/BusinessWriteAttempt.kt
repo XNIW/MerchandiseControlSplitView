@@ -10,8 +10,19 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 
+private const val CONDITIONAL_REPLAY_UNCONFIRMED = "business_write_conditional_replay_unconfirmed"
 internal const val BUSINESS_WRITE_EVENT = "LOCAL_BUSINESS_WRITE_V1"
 internal const val BUSINESS_WRITE_MAX_BYTES = 64 * 1024 * 1024
+
+// PostgREST may trim fractional zeroes or spell UTC as +00:00. The recovery
+// manifest and physical local fingerprint both require exactly six UTC digits.
+private val recoveryAckFormatter = java.time.format.DateTimeFormatterBuilder().appendInstant(6).toFormatter()
+
+private fun recoveryAckTimestamp(raw: String): String {
+    val instant = java.time.OffsetDateTime.parse(raw).toInstant()
+    require(instant.nano % 1_000 == 0) { "conditional_ack_timestamp_precision" }
+    return recoveryAckFormatter.format(instant)
+}
 
 data class BusinessWriteHeader(val id: Long, val payloadBytes: Long)
 
@@ -216,6 +227,11 @@ internal class BusinessWriteOutbox(
         if (effective?.supersededAttempt(entry) == true || BusinessResolutionLedger.hasNoCommitProof(entry)) {
             return Result.failure(IllegalStateException("business_write_requires_new_resolution"))
         }
+        if (attempt.payload.kind == "PATCH_CONDITIONAL" && entry.lastErrorType == CONDITIONAL_REPLAY_UNCONFIRMED) {
+            // A qualified zero-row replay cannot confirm or disprove the first request.
+            // Retain its exact seal for reconciliation, without retrying a spent version.
+            return Result.failure(IllegalStateException("business_write_requires_reconciliation"))
+        }
         val stamped = entry.copy(attemptCount=(entry.attemptCount.toLong()+1).coerceAtMost(Int.MAX_VALUE.toLong()).toInt(),
             lastAttemptAtMs=System.currentTimeMillis())
         db.withTransaction { requireScope(); recordBusinessIntentDispatch(db, attempt, entry.clientEventId); dao.update(stamped) }
@@ -252,10 +268,14 @@ internal class BusinessWriteOutbox(
                     require(patch.changedFields.all { it in expected && returned[it] == expected[it] }) {
                         "conditional_ack_values_mismatch"
                     }
-                    // Only the ACK projection uses the actual returned version. The original seal is untouched.
+                    // Normalize only the ACK projection. Keep the seal and raw response intact.
+                    val local = row.copy(
+                        updatedAt = recoveryAckTimestamp(row.updatedAt),
+                        primaryImageUpdatedAt = row.primaryImageUpdatedAt?.let(::recoveryAckTimestamp)
+                    )
                     attempt.copy(payload = attempt.payload.copy(revisions = listOf(
-                        attempt.payload.revisions.single().copy(remoteUpdatedAt = row.updatedAt,
-                            fingerprint = fingerprintProductInbound(row)))))
+                        attempt.payload.revisions.single().copy(remoteUpdatedAt = local.updatedAt,
+                            fingerprint = fingerprintProductInbound(local)))))
                 }
             }
             acknowledge(acknowledgedAttempt)
@@ -278,7 +298,10 @@ internal class BusinessWriteOutbox(
                 BusinessResolutionLedger.encodeNoCommitProof(stamped, sqlState)
             } else null
             // A rejection of a replay never erases the uncertain first dispatch.
-            dao.update(stamped.copy(lastErrorType = proof ?: "business_write_response_unconfirmed"))
+            val unresolved = if (!firstDispatch && attempt.payload.kind == "PATCH_CONDITIONAL" &&
+                error is BusinessWriteConditionalNoMatch) CONDITIONAL_REPLAY_UNCONFIRMED
+                else "business_write_response_unconfirmed"
+            dao.update(stamped.copy(lastErrorType = proof ?: unresolved))
         }
         return result.map { Unit }
     }

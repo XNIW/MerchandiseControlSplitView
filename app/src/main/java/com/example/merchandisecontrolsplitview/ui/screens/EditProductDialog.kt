@@ -102,12 +102,12 @@ import com.example.merchandisecontrolsplitview.util.CatalogTextField
 import com.example.merchandisecontrolsplitview.util.CatalogTextValidationException
 import com.example.merchandisecontrolsplitview.util.catalogTextErrorMessage
 import com.example.merchandisecontrolsplitview.util.normalizeClPriceInput
-import com.example.merchandisecontrolsplitview.util.normalizeClQuantityInput
+import com.example.merchandisecontrolsplitview.util.normalizeProductStockInput
 import com.example.merchandisecontrolsplitview.util.parseUserPriceInput
-import com.example.merchandisecontrolsplitview.util.parseUserQuantityInput
+import com.example.merchandisecontrolsplitview.util.parseProductStockInput
 import com.example.merchandisecontrolsplitview.util.OptionalNumericInputStatus
 import com.example.merchandisecontrolsplitview.util.validateOptionalUserPriceInput
-import com.example.merchandisecontrolsplitview.util.validateOptionalUserQuantityInput
+import com.example.merchandisecontrolsplitview.util.validateProductStockInput
 import com.example.merchandisecontrolsplitview.viewmodel.DatabaseViewModel
 import com.example.merchandisecontrolsplitview.viewmodel.ProductImageUiKey
 import com.example.merchandisecontrolsplitview.viewmodel.ProductImageUiState
@@ -197,7 +197,7 @@ internal fun EditProductDialog(
         }
 
     fun stockQuantityValidationMessage(value: String): String? =
-        when (validateOptionalUserQuantityInput(value).status) {
+        when (validateProductStockInput(value).status) {
             OptionalNumericInputStatus.INVALID -> quantityInvalidErrorText
             OptionalNumericInputStatus.NEGATIVE -> negativeQuantityErrorText
             OptionalNumericInputStatus.EMPTY,
@@ -431,7 +431,7 @@ internal fun EditProductDialog(
         retailPrice = parseUserPriceInput(retailPrice),
         supplierId = supplierId,
         categoryId = categoryId,
-        stockQuantity = parseUserQuantityInput(stockQuantity)
+        stockQuantity = parseProductStockInput(stockQuantity)
     )
 
     if (showDraftReview && draftReview != null) {
@@ -854,7 +854,7 @@ internal fun EditProductDialog(
                                 }
                                 .onFocusChanged { state ->
                                     if (!state.isFocused && routeVisible) {
-                                        stockQuantity = normalizeClQuantityInput(stockQuantity)
+                                        stockQuantity = normalizeProductStockInput(stockQuantity)
                                         if (stockQuantityError != null) {
                                             stockQuantityError = stockQuantityValidationMessage(stockQuantity)
                                         }
@@ -884,7 +884,7 @@ internal fun EditProductDialog(
                             .testTag("task141.edit.stock-quantity")
                             .onFocusChanged { state ->
                                 if (!state.isFocused && routeVisible) {
-                                    stockQuantity = normalizeClQuantityInput(stockQuantity)
+                                    stockQuantity = normalizeProductStockInput(stockQuantity)
                                     if (stockQuantityError != null) {
                                         stockQuantityError = stockQuantityValidationMessage(stockQuantity)
                                     }
@@ -1019,7 +1019,7 @@ internal fun EditProductDialog(
                                         retailPrice = parseUserPriceInput(retailPrice),
                                         supplierId = supplierId,
                                         categoryId = categoryId,
-                                        stockQuantity = parseUserQuantityInput(stockQuantity)
+                                        stockQuantity = parseProductStockInput(stockQuantity)
                                     )
                                 ).product
                             }.getOrElse { throwable ->

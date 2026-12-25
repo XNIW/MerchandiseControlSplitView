@@ -34,7 +34,7 @@ import java.io.File
         SyncRecoveryManifestRow::class
     ],
     views = [ProductPriceSummary::class],
-    version = 22,
+    version = 23,
     exportSchema = true
 )
 @TypeConverters(HistoryEntryConverters::class)
@@ -530,6 +530,13 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_22_23 = object : Migration(22, 23) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE pending_catalog_tombstones ADD COLUMN expectedUpdatedAt TEXT")
+                db.execSQL("ALTER TABLE pending_catalog_tombstones ADD COLUMN archiveBlock TEXT")
+            }
+        }
+
         internal val PRODUCTION_MIGRATIONS: List<Migration> = listOf(
             MIGRATION_1_2,
             MIGRATION_2_3,
@@ -551,7 +558,8 @@ abstract class AppDatabase : RoomDatabase() {
             MIGRATION_18_19,
             MIGRATION_19_20,
             MIGRATION_20_21,
-            MIGRATION_21_22
+            MIGRATION_21_22,
+            MIGRATION_22_23
         )
 
         fun getDatabase(context: Context): AppDatabase =

@@ -135,4 +135,29 @@ class ClNumberFormattersTest {
             validateOptionalUserQuantityInput("-0,5"),
         )
     }
+
+    @Test
+    fun editorStockKeepsThreeDecimalPlacesOnBlurAndSave() {
+        for (quantity in listOf(0.125, 3.125, 4.125, 12.345, 999.999, 1234.567, 4125.0)) {
+            val text = formatClQuantityInput(quantity)
+            assertEquals(text, normalizeProductStockInput(text))
+            assertEquals(quantity, parseProductStockInput(text)!!, 0.0)
+            assertEquals(quantity, validateProductStockInput(text).value!!, 0.0)
+        }
+    }
+
+    @Test
+    fun editorStockDistinguishesMixedSeparatorsFromWholeClpPrices() {
+        assertEquals(4.125, parseProductStockInput("4.125")!!, 0.0)
+        assertEquals(1234567.0, parseProductStockInput("1.234.567")!!, 0.0)
+        assertNull(parseProductStockInput("1 2"))
+        assertNull(parseProductStockInput("4,,125"))
+        assertEquals(OptionalNumericInputStatus.NEGATIVE, validateProductStockInput("-4,125").status)
+        assertEquals(OptionalNumericInputStatus.EMPTY, validateProductStockInput("").status)
+        for (text in listOf("1.234,567", "1,234.567")) {
+            assertEquals(1234.567, parseProductStockInput(text)!!, 0.0)
+        }
+        assertEquals(1300.0, parseUserPriceInput("1.300")!!, 0.0)
+        assertEquals(1300.0, parseUserPriceInput("1,300")!!, 0.0)
+    }
 }

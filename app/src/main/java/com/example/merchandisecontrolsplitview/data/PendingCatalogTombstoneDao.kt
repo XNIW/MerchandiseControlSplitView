@@ -17,6 +17,9 @@ interface PendingCatalogTombstoneDao {
     @Query("SELECT COUNT(*) FROM pending_catalog_tombstones")
     suspend fun count(): Int
 
+    @Query("UPDATE pending_catalog_tombstones SET attemptCount = attemptCount + 1, archiveBlock = 'unconfirmed' WHERE id = :id")
+    suspend fun blockArchive(id: Long)
+
     @Query("DELETE FROM pending_catalog_tombstones WHERE id = :id")
     suspend fun deleteById(id: Long)
 

@@ -21,5 +21,8 @@ data class PendingCatalogTombstone(
     val entityType: String,
     val remoteId: String,
     val enqueuedAtMs: Long,
-    val attemptCount: Int = 0
+    val attemptCount: Int = 0,
+    // Legacy rows have no verified revision. Never infer one at dispatch.
+    val expectedUpdatedAt: String? = null,
+    val archiveBlock: String? = null
 )

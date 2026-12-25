@@ -45,6 +45,43 @@ class ShopSyncRecoveryCoordinatorTest {
     private lateinit var app: Application
     private lateinit var db: AppDatabase
     private lateinit var repository: DefaultInventoryRepository
+    // Existing recovery fixtures exercise callbacks for accepted writes (and a scripted
+    // loss followed by the original receipt). Supply the versioned representation now
+    // required by the real outbox. The conditional-miss path has its own transport tests.
+    private abstract inner class RecoveryAckCatalog : CatalogRemoteDataSource by NoOpCatalogRemoteForRecoveryTest {
+        private val versions by lazy {
+            (remote.fixture.rows.getValue(ShopSyncRowDomain.PRODUCTS) as ShopSyncRows.Products)
+                .values.associateBy { it.id }.toMutableMap()
+        }
+
+        final override suspend fun patchProductConditionally(
+            id: String, ownerUserId: String, shopId: String?, patch: InventoryProductPatch,
+            expectedUpdatedAt: String, expectedDeletedAt: String?
+        ): Result<List<InventoryProductRow>> {
+            val row = versions.getValue(id)
+            check(row.ownerUserId == ownerUserId && row.shopId == shopId)
+            if (java.time.Instant.parse(row.updatedAt) != java.time.Instant.parse(expectedUpdatedAt) || row.deletedAt != expectedDeletedAt)
+                return Result.success(emptyList())
+            return patchProduct(id, ownerUserId, shopId, patch).map {
+                val next = row.copy(
+                    // PostgREST returns an offset. Recovery manifests use six-digit UTC.
+                    updatedAt = java.time.Instant.parse(expectedUpdatedAt).plusSeconds(1)
+                        .toString().replace("Z", "+00:00"),
+                    barcode = if ("barcode" in patch.changedFields) requireNotNull(patch.barcode) else row.barcode,
+                    productName = if ("productname" in patch.changedFields) patch.productName else row.productName,
+                    itemNumber = if ("itemnumber" in patch.changedFields) patch.itemNumber else row.itemNumber,
+                    secondProductName = if ("secondproductname" in patch.changedFields) patch.secondProductName else row.secondProductName,
+                    purchasePrice = if ("purchaseprice" in patch.changedFields) patch.purchasePrice else row.purchasePrice,
+                    retailPrice = if ("retailprice" in patch.changedFields) patch.retailPrice else row.retailPrice,
+                    supplierId = if ("supplier" in patch.changedFields) patch.supplierId else row.supplierId,
+                    categoryId = if ("category" in patch.changedFields) patch.categoryId else row.categoryId,
+                    stockQuantity = if ("stockquantity" in patch.changedFields) patch.stockQuantity else row.stockQuantity)
+                versions[id] = next
+                listOf(next)
+            }
+        }
+    }
+
     private lateinit var remote: RecoveryRemoteFixture
     private val databaseNames = mutableSetOf<String>()
     private val ackWitnessJson = Json { encodeDefaults = true }
@@ -110,7 +147,7 @@ class ShopSyncRecoveryCoordinatorTest {
             override suspend fun upsertProductPrices(rows: List<InventoryProductPriceRow>, shopId: String?) =
                 Result.success(Unit)
         }
-        val catalog = object : CatalogRemoteDataSource by NoOpCatalogRemoteForRecoveryTest {
+        val catalog = object : RecoveryAckCatalog() {
             override suspend fun patchProduct(id: String, ownerUserId: String, shopId: String?,
                 patch: InventoryProductPatch) = Result.success(Unit)
         }
@@ -429,7 +466,7 @@ class ShopSyncRecoveryCoordinatorTest {
                 return Result.success(Unit)
             }
         }
-        val catalog = object : CatalogRemoteDataSource by NoOpCatalogRemoteForRecoveryTest {
+        val catalog = object : RecoveryAckCatalog() {
             override suspend fun patchProduct(id: String, ownerUserId: String, shopId: String?,
                 patch: InventoryProductPatch) = Result.success(Unit)
         }
@@ -753,7 +790,7 @@ class ShopSyncRecoveryCoordinatorTest {
         val firstDirty = requireNotNull(db.productRemoteRefDao().getByProductId(original.id))
         assertEquals(originalRef.localChangeRevision + 1, firstDirty.localChangeRevision)
         assertTrue(firstDirty.localChangeRevision > firstDirty.lastSyncedLocalRevision)
-        val cloud = object : CatalogRemoteDataSource by NoOpCatalogRemoteForRecoveryTest {
+        val cloud = object : RecoveryAckCatalog() {
             override suspend fun patchProduct(
                 id: String, ownerUserId: String, shopId: String?, patch: InventoryProductPatch
             ): Result<Unit> {
@@ -1024,7 +1061,7 @@ class ShopSyncRecoveryCoordinatorTest {
             priority.checkpointForTest = null
             DefaultInventoryRepositoryTestHooks.afterLocalProductWrite = oldWriteHook
             if (!cancelSaveAfterWrite) {
-                val ackRemote = object : CatalogRemoteDataSource by NoOpCatalogRemoteForRecoveryTest {
+                val ackRemote = object : RecoveryAckCatalog() {
                     override suspend fun patchProduct(id: String, ownerUserId: String, shopId: String?, patch: InventoryProductPatch) =
                         Result.success(Unit)
                 }
@@ -3503,7 +3540,7 @@ class ShopSyncRecoveryCoordinatorTest {
             assertNull(db.syncRecoveryJournalDao().get())
             assertFalse(tracker.businessDataScopeState.value.allowsCloudSync)
             val pushed = kotlinx.coroutines.CompletableDeferred<Unit>()
-            val cloud = object : CatalogRemoteDataSource by NoOpCatalogRemoteForRecoveryTest {
+            val cloud = object : RecoveryAckCatalog() {
                 override suspend fun upsertProducts(rows: List<InventoryProductRow>): Result<Unit> {
                     assertEquals("Durable intent with lost callback", rows.single().productName)
                     pushed.complete(Unit); return Result.success(Unit)
@@ -3662,7 +3699,7 @@ class ShopSyncRecoveryCoordinatorTest {
         repository = DefaultInventoryRepository(db, tracker, reader)
         val original = requireNotNull(db.productDao().findByBarcode("target-barcode"))
         if (push) repository.updateProduct(original.copy(productName = "Local intent before catalog push"))
-        val cloud = object : CatalogRemoteDataSource by NoOpCatalogRemoteForRecoveryTest {
+        val cloud = object : RecoveryAckCatalog() {
             override suspend fun upsertProducts(rows: List<InventoryProductRow>): Result<Unit> = Result.success(Unit)
             override suspend fun patchProduct(id: String, ownerUserId: String, patch: InventoryProductPatch): Result<Unit> = Result.success(Unit)
             override suspend fun patchProduct(id: String, ownerUserId: String, shopId: String?, patch: InventoryProductPatch): Result<Unit> =
@@ -4055,7 +4092,7 @@ class ShopSyncRecoveryCoordinatorTest {
         val operationKeys = mutableListOf<String>()
         var loseFirst = true
         var cloudName = original.productName
-        val push = object : CatalogRemoteDataSource by NoOpCatalogRemoteForRecoveryTest {
+        val push = object : RecoveryAckCatalog() {
             override suspend fun patchProduct(id: String, ownerUserId: String, shopId: String?, patch: InventoryProductPatch): Result<Unit> {
                 attempts += patch
                 operationKeys += db.syncEventOutboxDao().listPending(ACCOUNT,100)
@@ -4128,7 +4165,7 @@ class ShopSyncRecoveryCoordinatorTest {
                 return Result.success(Unit)
             }
         }
-        val catalog=object : CatalogRemoteDataSource by NoOpCatalogRemoteForRecoveryTest {
+        val catalog=object : RecoveryAckCatalog() {
             override suspend fun patchProduct(id: String,ownerUserId: String,shopId: String?,patch: InventoryProductPatch)=Result.success(Unit)
         }
         repository.updateProduct(initial.copy(retailPrice=31.0))
@@ -4204,7 +4241,7 @@ class ShopSyncRecoveryCoordinatorTest {
                 return Result.success(Unit)
             }
         }
-        val catalog = object : CatalogRemoteDataSource by NoOpCatalogRemoteForRecoveryTest {
+        val catalog = object : RecoveryAckCatalog() {
             override suspend fun patchProduct(id: String, ownerUserId: String, shopId: String?, patch: InventoryProductPatch) = Result.success(Unit)
         }
         repository.updateProduct(initial.copy(retailPrice = 31.0))
@@ -4319,7 +4356,7 @@ class ShopSyncRecoveryCoordinatorTest {
         db.syncRecoveryJournalDao().deleteAll()
         val product = requireNotNull(db.productDao().findByBarcode("target-barcode"))
         repository.updateProduct(product.copy(productName="Actually acknowledged local edit"))
-        val push = object : CatalogRemoteDataSource by NoOpCatalogRemoteForRecoveryTest {
+        val push = object : RecoveryAckCatalog() {
             override suspend fun patchProduct(id: String, ownerUserId: String, shopId: String?, patch: InventoryProductPatch) = Result.success(Unit)
         }
         val prices = object : ProductPriceRemoteDataSource by NoOpPriceRemoteForRecoveryTest {
@@ -8441,7 +8478,7 @@ class ShopSyncRecoveryCoordinatorTest {
         assertOrdinaryUnchangedPublication(baseline)
         val pushed = mutableListOf<InventoryProductRow>()
         val patches = mutableListOf<InventoryProductPatch>()
-        val pushRemote = object : CatalogRemoteDataSource by NoOpCatalogRemoteForRecoveryTest {
+        val pushRemote = object : RecoveryAckCatalog() {
             override suspend fun upsertProducts(rows: List<InventoryProductRow>): Result<Unit> {
                 pushed += rows
                 return Result.success(Unit)

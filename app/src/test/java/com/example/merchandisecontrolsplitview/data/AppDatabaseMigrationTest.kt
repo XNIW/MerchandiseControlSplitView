@@ -180,7 +180,7 @@ class AppDatabaseMigrationTest {
         val migrated = openMigratedDatabase(migratedName)
         val fresh = openFreshDatabase(freshName)
 
-        assertEquals("22", querySingleValue(migrated, "PRAGMA user_version"))
+        assertEquals("23", querySingleValue(migrated, "PRAGMA user_version"))
 
         val product = migrated.productDao().findByBarcode("8050000000012")
         assertNotNull(product)
@@ -525,7 +525,7 @@ class AppDatabaseMigrationTest {
         val migrated = openMigratedDatabase(migratedName)
         val fresh = openFreshDatabase(freshName)
 
-        assertEquals("22", querySingleValue(migrated, "PRAGMA user_version"))
+        assertEquals("23", querySingleValue(migrated, "PRAGMA user_version"))
 
         val product = migrated.productDao().findByBarcode("8050000000077")
         assertNotNull(product)
@@ -681,7 +681,7 @@ class AppDatabaseMigrationTest {
         val fresh = openFreshDatabase(freshName)
 
         // Versione aggiornata allo schema corrente
-        assertEquals("22", querySingleValue(migrated, "PRAGMA user_version"))
+        assertEquals("23", querySingleValue(migrated, "PRAGMA user_version"))
 
         // La nuova tabella bridge è stata creata
         assertTrue(tableExists(migrated, "history_entry_remote_refs"))
@@ -932,7 +932,7 @@ class AppDatabaseMigrationTest {
         val fresh = openFreshDatabase(freshName)
 
         // Versione aggiornata allo schema Room corrente
-        assertEquals("22", querySingleValue(migrated, "PRAGMA user_version"))
+        assertEquals("23", querySingleValue(migrated, "PRAGMA user_version"))
 
         // L'indice unico su remoteId ora esiste
         val bridgeIndexes = indexInfo(migrated, "history_entry_remote_refs")
@@ -1116,7 +1116,7 @@ class AppDatabaseMigrationTest {
         val fresh = openFreshDatabase(freshName)
 
         // Versione aggiornata allo schema Room corrente
-        assertEquals("22", querySingleValue(migrated, "PRAGMA user_version"))
+        assertEquals("23", querySingleValue(migrated, "PRAGMA user_version"))
 
         // Schema bridge allineato con fresh install (schema Room corrente)
         assertEquals(
@@ -1885,13 +1885,30 @@ class AppDatabaseMigrationTest {
     }
 
     @Test
-    fun `production migration registry is contiguous forward-only through 21 to 22`() {
+    fun `migration 22 to 23 retains legacy tombstones without inventing a version`() = runTest {
+        val dbName = "archive-version-22-23.db"
+        createLegacyDatabase(dbName, version = 22) { db ->
+            db.execSQL("CREATE TABLE pending_catalog_tombstones (id INTEGER PRIMARY KEY, entityType TEXT, remoteId TEXT, enqueuedAtMs INTEGER, attemptCount INTEGER)")
+            db.execSQL("INSERT INTO pending_catalog_tombstones VALUES (1,'PRODUCT','old',12,3)")
+        }
+        val migrated = openSupportMigratedDatabase(dbName, targetVersion = 23) { db, from, to ->
+            assertEquals(22, from)
+            assertEquals(23, to)
+            AppDatabase.MIGRATION_22_23.migrate(db)
+        }
+        assertEquals("3", querySingleValue(migrated,
+            "SELECT attemptCount FROM pending_catalog_tombstones WHERE id=1 AND remoteId='old' AND expectedUpdatedAt IS NULL AND archiveBlock IS NULL"))
+        migrated.close()
+    }
+
+    @Test
+    fun `production migration registry is contiguous forward-only through 22 to 23`() {
         val registeredPaths = AppDatabase.PRODUCTION_MIGRATIONS.map { migration ->
             migration.startVersion to migration.endVersion
         }
 
         assertEquals(
-            (1 until 22).map { version -> version to version + 1 },
+            (1 until 23).map { version -> version to version + 1 },
             registeredPaths
         )
         assertTrue(registeredPaths.contains(20 to 21))
@@ -1904,7 +1921,7 @@ class AppDatabaseMigrationTest {
     fun `fresh current schema opens and Options status DAO queries execute`() = runTest {
         val db = openFreshDatabase("p05-current-schema-options-status.db")
 
-        assertEquals("22", querySingleValue(db, "PRAGMA user_version"))
+        assertEquals("23", querySingleValue(db, "PRAGMA user_version"))
         assertEquals(0, db.productDao().count())
         assertEquals(0, db.supplierDao().count())
         assertEquals(0, db.categoryDao().count())
@@ -1941,7 +1958,7 @@ class AppDatabaseMigrationTest {
             null,
             SQLiteDatabase.OPEN_READWRITE
         ).use { database ->
-            database.version = 23
+            database.version = 24
         }
 
         val failure = runCatching {
@@ -1964,7 +1981,7 @@ class AppDatabaseMigrationTest {
             null,
             SQLiteDatabase.OPEN_READONLY
         ).use { database ->
-            assertEquals(23, database.version)
+            assertEquals(24, database.version)
             database.rawQuery(
                 "SELECT productName FROM products WHERE barcode = 'p05-sentinel'",
                 null

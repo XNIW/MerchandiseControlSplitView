@@ -4018,6 +4018,8 @@ class DefaultInventoryRepositoryTest {
         assertEquals(1, pending.size)
         assertEquals(PendingCatalogTombstoneEntityTypes.PRODUCT, pending[0].entityType)
         assertEquals(rid, pending[0].remoteId)
+        assertNull(pending.single().expectedUpdatedAt)
+        assertEquals("missing_revision", pending.single().archiveBlock)
         assertEquals(1, catalogChangeCount)
     }
 
@@ -9977,7 +9979,8 @@ class DefaultInventoryRepositoryTest {
         )
         val product = repository.findProductByBarcode("task135-fallback-delete")!!
         db.openHelper.writableDatabase.execSQL("DELETE FROM product_remote_refs WHERE productId = ${product.id}")
-        db.productRemoteRefDao().insert(ProductRemoteRef(productId = product.id, remoteId = remoteId))
+        db.productRemoteRefDao().insert(ProductRemoteRef(productId = product.id, remoteId = remoteId,
+            remoteUpdatedAt = "2026-10-23T12:00:00.123456Z"))
         val productCatalogChanged = mutableListOf<Long>()
         var genericCatalogChanged = 0
         repository.onProductCatalogChanged = { productCatalogChanged += it }
@@ -10012,6 +10015,7 @@ class DefaultInventoryRepositoryTest {
         assertEquals(1, remote.productTombstones.size)
         assertEquals(remoteId, remote.productTombstones.single().id)
         assertEquals(owner, remote.productTombstones.single().ownerUserId)
+        assertEquals("2026-10-23T12:00:00.123456Z", remote.productTombstones.single().expectedUpdatedAt)
         assertEquals(1, summary.pushedProducts)
         assertEquals(0, remote.fetchCount)
         assertEquals(0, priceRemote.fetchCount)

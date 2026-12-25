@@ -198,3 +198,21 @@ fun formatGridNumericDisplay(
         null -> rawValue
     }
 }
+
+// Product editor values are entered without grouping, unlike imported grid cells.
+internal fun parseProductStockInput(value: String?): Double? {
+    val clean = value?.trim() ?: return null
+    if (clean.any { it.isWhitespace() }) return null
+    // A single separator is decimal, even before exactly three digits. Try mixed
+    // decimal forms before falling back to consistently grouped whole numbers.
+    return parseUserNumericInput(clean) ?: clean.takeIf {
+        it.count { c -> c == '.' } >= 2 && ',' !in it ||
+            it.count { c -> c == ',' } >= 2 && '.' !in it
+    }?.let(::parseUserQuantityInput)
+}
+
+internal fun validateProductStockInput(value: String?): OptionalNumericInputValidation =
+    validateOptionalNumericInput(value, ::parseProductStockInput)
+
+internal fun normalizeProductStockInput(value: String): String =
+    parseProductStockInput(value)?.let(::formatClQuantityInput) ?: value.trim()

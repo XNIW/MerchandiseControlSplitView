@@ -317,7 +317,33 @@ class SupabaseCatalogRemoteDataSource(
         patchTombstone("inventory_categories", patch)
 
     override suspend fun markProductTombstoned(patch: CatalogTombstonePatch): Result<Unit> =
-        patchTombstone("inventory_products", patch)
+        runCatching {
+            val version = requireNotNull(patch.expectedUpdatedAt)
+            val shop = patch.shopId
+            require(isConditionalUuid(patch.id) && isConditionalUuid(patch.ownerUserId) &&
+                (shop == null || isConditionalUuid(shop)) && CONDITIONAL_TIMESTAMP.matches(version))
+            val deletedAt = java.time.Instant.parse(patch.deletedAt)
+                .truncatedTo(java.time.temporal.ChronoUnit.MICROS)
+            val rows = requireClient().postgrest["inventory_products"].update(
+                update = { set("deleted_at", deletedAt.toString()) },
+                request = {
+                    select(Columns.raw(CONDITIONAL_PRODUCT_COLUMNS))
+                    filter {
+                        eq("id", patch.id)
+                        eq("owner_user_id", patch.ownerUserId)
+                        if (shop == null) filter("shop_id", FilterOperator.IS, null) else eq("shop_id", shop)
+                        eq("updated_at", version)
+                        filter("deleted_at", FilterOperator.IS, null)
+                    }
+                }
+            ).decodeList<InventoryProductRow>()
+            val row = rows.singleOrNull() ?: throw ProductArchiveUnconfirmed()
+            if (row.id != patch.id || row.ownerUserId != patch.ownerUserId || row.shopId != shop ||
+                row.updatedAt?.let(CONDITIONAL_TIMESTAMP::matches) != true ||
+                row.deletedAt?.let { java.time.Instant.parse(it) } != deletedAt) {
+                throw ProductArchiveUnconfirmed()
+            }
+        }
 
     private suspend fun patchTombstone(table: String, patch: CatalogTombstonePatch): Result<Unit> =
         runCatching {

@@ -3760,12 +3760,11 @@ fun ManualEntryDialog(
         quantityValidation.isAccepted
 
     val passChangesGate = when {
-        // Prodotto esiste in DB → consenti solo se diverso dal DB
+        // Counting an existing product adds a row to this inventory. Its catalog
+        // fields can be unchanged. Check the grid immediately, even during lookup.
+        !isEditMode -> manualBarcodeIndex(viewModel.excelData, barcode) < 0
         productFromDb != null -> hasChangesAgainstDb
-        // Edit di riga o prefill iniziale dal DB → consenti solo se diverso dalla baseline originale
-        isEditMode || productToPrefill != null -> hasChangesAgainstOriginal
-        // Nuova riga “vergine” → basta che i campi siano validi
-        else -> true
+        else -> hasChangesAgainstOriginal
     }
 
     val isConfirmEnabled = basicValid && passChangesGate

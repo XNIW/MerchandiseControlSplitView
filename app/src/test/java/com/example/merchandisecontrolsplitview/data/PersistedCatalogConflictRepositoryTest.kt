@@ -62,9 +62,15 @@ class PersistedCatalogConflictRepositoryTest {
     private var rejectedBatchOriginals: List<SyncEventOutboxEntry> = emptyList()
     private val shop = SelectedShop(RESOLUTION_SHOP, "R4-OWNED", "Controlled R4", "shop_owner", "active", true)
     private val scope get() = task126ActiveOwnerStoreScope(RESOLUTION_OWNER, shop)
+    private val rejectedPrices = mutableListOf<String>()
+    private var rejectPrices = false
     private val prices = object : ProductPriceRemoteDataSource {
         override val isConfigured = true
-        override suspend fun upsertProductPrices(rows: List<InventoryProductPriceRow>) = Result.success(Unit)
+        override suspend fun upsertProductPrices(rows: List<InventoryProductPriceRow>): Result<Unit> {
+            if (!rejectPrices) return Result.success(Unit)
+            rejectedPrices += rows.map { it.id }
+            return typedRejection("23505") { SupabaseProductPriceRemoteDataSource(it).upsertProductPrices(rows) }
+        }
         override suspend fun fetchProductPrices() = Result.success(emptyList<InventoryProductPriceRow>())
         override suspend fun fetchProductPricesByIds(remoteIds: Set<String>) = Result.success(emptyList<InventoryProductPriceRow>())
     }
@@ -100,6 +106,107 @@ class PersistedCatalogConflictRepositoryTest {
         DefaultInventoryRepositoryTestHooks.afterLocalProductWrite = null
         if (::db.isInitialized && db.isOpen) db.close()
         // Owned fixture evidence remains available after a failure; no generic staging/database sweep.
+    }
+
+    @Test
+    fun archiveRetainsRenderedRemoteVersionAcrossReopen() = runTest {
+        recoverCurrentRemoteSnapshot()
+        val before = ref()
+        assertNotNull(before.remoteUpdatedAt)
+        repository.deleteProduct(product())
+        reopen()
+        db.openHelper.readableDatabase.query(
+            "SELECT remoteId,expectedUpdatedAt FROM pending_catalog_tombstones WHERE entityType='PRODUCT'"
+        ).use { cursor ->
+            assertTrue(cursor.moveToFirst())
+            assertEquals(before.remoteId, cursor.getString(0))
+            assertEquals(before.remoteUpdatedAt, cursor.getString(1))
+            assertFalse(cursor.moveToNext())
+        }
+    }
+
+    @Test
+    fun zeroRowArchiveIsHeldAcrossReopenWithoutDeletingTheNewerPeer() = runTest {
+        recoverCurrentRemoteSnapshot()
+        val remote = requireNotNull(reader.remoteRow)
+        repository.deleteProduct(product())
+        reader.remoteRows[remote.id] = remote.copy(productName = "Newer", updatedAt = "2026-10-24T11:00:00Z")
+        push().getOrThrow()
+        val retained = db.pendingCatalogTombstoneDao().listPendingOrdered().single()
+        assertEquals(remote.updatedAt, retained.expectedUpdatedAt)
+        assertEquals("unconfirmed", retained.archiveBlock)
+        assertEquals(1, retained.attemptCount)
+        reopen()
+        push().getOrThrow()
+        assertEquals(retained, db.pendingCatalogTombstoneDao().listPendingOrdered().single())
+        assertNull(reader.remoteRow?.deletedAt)
+    }
+
+    @Test
+    fun rejectedPriceRemainsOneLogicalAttemptAcrossRestart() = runTest {
+        recoverCurrentRemoteSnapshot()
+        val base = product()
+        repository.updateProductFromEditor(base, base.copy(retailPrice = 1450.0))
+        rejectPrices = true
+        assertTrue(push().getOrThrow().priceSyncFailed)
+        val rejected = writes().single()
+        assertTrue(BusinessResolutionLedger.hasNoCommitProof(rejected))
+        assertEquals(1, rejectedPrices.size)
+        reopen()
+        assertTrue(push().getOrThrow().priceSyncFailed)
+        assertEquals(1, rejectedPrices.size)
+        assertEquals(rejected, writes().single())
+        assertTrue(repository.hasCatalogCloudPendingWorkInclusive())
+    }
+
+    @Test
+    fun ordinarySaveAgainstNewerPeerRetainsIntentAfterReopen() = runTest {
+        recoverCurrentRemoteSnapshot()
+        val base = product()
+        val version = ref().remoteUpdatedAt
+        assertNotNull(version)
+        repository.updateProductFromEditor(base, base.copy(productName = "Local offline"))
+        backend.peerChange { it.copy(productName = "Peer first") }
+        val peer = reader.remoteRow
+        push()
+        assertEquals(peer, reader.remoteRow)
+        assertEquals(1, backend.conditionalCalls)
+        assertEquals(0, backend.conditionalMutations)
+        assertTrue(BusinessResolutionLedger.hasNoCommitProof(writes().single()))
+        reopen()
+        assertEquals("Local offline", product().productName)
+        assertFalse(repository.observeProductCloudConfirmed(product().id).first())
+        val context = prepare()
+        assertTrue(context.blockingReason, context.canResolve)
+        assertEquals("Peer first", context.remote?.productName)
+        assertTrue(repository.resolvePersistedCatalogConflict(context, PersistedCatalogConflictChoice.AdoptRemote)
+            is PersistedCatalogConflictResult.Resolved)
+        assertEquals("Peer first", product().productName)
+    }
+
+    @Test
+    fun ordinarySaveLosingResponseDoesNotWriteTwiceOrInventAcknowledgement() = runTest {
+        recoverCurrentRemoteSnapshot()
+        val base = product()
+        repository.updateProductFromEditor(base, base.copy(productName = "One mutation"))
+        backend.mode = ResolutionTransportMode.CommitThenLoseAck
+        assertTrue(push().isFailure)
+        val committed = reader.remoteRow
+        assertEquals("One mutation", committed?.productName)
+        reopen()
+        backend.mode = ResolutionTransportMode.Accept
+        push()
+        assertEquals(committed, reader.remoteRow)
+        assertEquals(1, backend.conditionalMutations)
+        val retained = writes().single()
+        assertFalse(BusinessResolutionLedger.hasNoCommitProof(retained))
+        assertEquals(2, retained.attemptCount)
+        assertEquals("business_write_conditional_replay_unconfirmed", retained.lastErrorType)
+        reopen()
+        push()
+        assertEquals(2, backend.conditionalCalls)
+        assertEquals(retained, writes().single())
+        assertFalse(repository.observeProductCloudConfirmed(product().id).first())
     }
 
     @Test
@@ -285,12 +392,16 @@ class PersistedCatalogConflictRepositoryTest {
         assertEquals(0, push().getOrThrow().pushedProducts)
         val replay = requireNotNull(db.syncEventOutboxDao().getById(seal.id))
         assertEquals(first.metadataJson, replay.metadataJson)
-        assertEquals("business_write_response_unconfirmed", replay.lastErrorType)
+        assertEquals("business_write_conditional_replay_unconfirmed", replay.lastErrorType)
         assertEquals(2, replay.attemptCount)
         assertEquals(ack, ref().lastSyncedLocalRevision)
         assertEquals(1, backend.conditionalMutations)
         assertEquals(2, backend.conditionalCalls)
         assertFalse(BusinessResolutionLedger.hasNoCommitProof(replay))
+        reopen()
+        assertEquals(0, push().getOrThrow().pushedProducts)
+        assertEquals(2, backend.conditionalCalls)
+        assertEquals(replay, db.syncEventOutboxDao().getById(seal.id))
         assertTrue(repository.hasCatalogCloudPendingWorkInclusive())
         assertFalse(repository.observeProductCloudConfirmed(base.id).first())
     }
@@ -761,7 +872,12 @@ private class ResolutionCatalogTransport(private val reader: ResolutionQualified
         Result.success(InventoryCatalogFetchBundle(emptyList(), emptyList(), reader.remoteRows.values.filter { it.id in productIds }))
     override suspend fun markSupplierTombstoned(patch: CatalogTombstonePatch) = Result.failure<Unit>(AssertionError("unexpected supplier deletion"))
     override suspend fun markCategoryTombstoned(patch: CatalogTombstonePatch) = Result.failure<Unit>(AssertionError("unexpected category deletion"))
-    override suspend fun markProductTombstoned(patch: CatalogTombstonePatch) = Result.failure<Unit>(AssertionError("unexpected product deletion"))
+    override suspend fun markProductTombstoned(patch: CatalogTombstonePatch): Result<Unit> {
+        val row = requireNotNull(reader.remoteRows[patch.id])
+        if (row.updatedAt != patch.expectedUpdatedAt) return Result.failure(ProductArchiveUnconfirmed())
+        reader.remoteRows[patch.id] = row.copy(deletedAt = patch.deletedAt, updatedAt = nextTimestamp())
+        return Result.success(Unit)
+    }
 }
 
 private class ResolutionQualifiedReader : ShopSyncReadRemoteDataSource {
@@ -963,15 +1079,18 @@ private class ResolutionQualifiedReader : ShopSyncReadRemoteDataSource {
 }
 
 /** The actual pinned SDK constructs the typed HTTP 409/23503 failure; no string classifier shortcut. */
+private suspend fun <T> typedConstraintRejection(send: suspend (CatalogRemoteDataSource) -> Result<T>): Result<T> =
+    typedRejection("23503") { send(SupabaseCatalogRemoteDataSource(it)) }
+
 @OptIn(io.github.jan.supabase.annotations.SupabaseInternal::class)
-private suspend fun <T> typedConstraintRejection(send: suspend (CatalogRemoteDataSource) -> Result<T>): Result<T> {
+private suspend fun <T> typedRejection(code: String, send: suspend (io.github.jan.supabase.SupabaseClient) -> Result<T>): Result<T> {
     val requests = java.util.concurrent.atomic.AtomicInteger()
     val sdk = createSupabaseClient("http://127.0.0.1:1", "synthetic-public-key") {
         httpEngine = OkHttp.create { config { addInterceptor { chain ->
             requests.incrementAndGet()
             okhttp3.Response.Builder().request(chain.request()).protocol(okhttp3.Protocol.HTTP_1_1)
                 .code(409).message("Controlled atomic rejection")
-                .body("""{"code":"23503","message":"controlled atomic rejection","details":null,"hint":null}"""
+                .body("""{"code":"$code","message":"controlled atomic rejection","details":null,"hint":null}"""
                     .toResponseBody("application/json".toMediaType())).build()
         } } }
         coroutineDispatcher = Dispatchers.IO
@@ -987,9 +1106,9 @@ private suspend fun <T> typedConstraintRejection(send: suspend (CatalogRemoteDat
         sdk.auth.importSession(UserSession(accessToken = "synthetic-access", refreshToken = "synthetic-refresh",
             expiresIn = 86_400, tokenType = "bearer", user = UserInfo(aud = "authenticated", id = RESOLUTION_OWNER),
             expiresAt = Clock.System.now() + 1.days), autoRefresh = false)
-        val result = kotlinx.coroutines.withTimeout(5_000L) { send(SupabaseCatalogRemoteDataSource(sdk)) }
+        val result = kotlinx.coroutines.withTimeout(5_000L) { send(sdk) }
         val error = result.exceptionOrNull()
-        check(error is PostgrestRestException && error.code == "23503" && error.statusCode == 409)
+        check(error is PostgrestRestException && error.code == code && error.statusCode == 409)
         check(requests.get() == 1)
         return result
     } finally { sdk.close() }

@@ -81,8 +81,11 @@ data class CatalogTombstonePatch(
     val ownerUserId: String,
     val shopId: String? = null,
     val deletedAt: String,
-    val updatedAt: String
+    val updatedAt: String,
+    val expectedUpdatedAt: String? = null
 )
+
+internal class ProductArchiveUnconfirmed : IllegalStateException("Product archive requires verification")
 
 data class InventoryCatalogFetchBundle(
     val suppliers: List<InventorySupplierRow>,

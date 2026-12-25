@@ -76,20 +76,22 @@ internal fun DraftProductConflictReview(
             }
         },
         confirmButton = {
-            if (available) Column(horizontalAlignment = Alignment.End) {
-                TextButton(modifier = Modifier.testTag("product-editor-draft-use-current"),
-                    onClick = { onPrepare(emptySet()) }) {
-                    Text(stringResource(R.string.product_editor_use_current))
+            // One action group keeps Material from positioning the dismiss action
+            // over the second row of a multi-line confirm slot on compact screens.
+            Column(horizontalAlignment = Alignment.End) {
+                if (available) {
+                    TextButton(modifier = Modifier.testTag("product-editor-draft-use-current"),
+                        onClick = { onPrepare(emptySet()) }) {
+                        Text(stringResource(R.string.product_editor_use_current))
+                    }
+                    TextButton(modifier = Modifier.testTag("product-editor-draft-use-selected"),
+                        enabled = selected.isNotEmpty(), onClick = { onPrepare(selected) }) {
+                        Text(stringResource(R.string.product_editor_prepare_selected))
+                    }
                 }
-                TextButton(modifier = Modifier.testTag("product-editor-draft-use-selected"),
-                    enabled = selected.isNotEmpty(), onClick = { onPrepare(selected) }) {
-                    Text(stringResource(R.string.product_editor_prepare_selected))
+                TextButton(onClick = onDismiss, modifier = Modifier.testTag("product-editor-draft-back")) {
+                    Text(stringResource(R.string.product_editor_return_to_edit))
                 }
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss, modifier = Modifier.testTag("product-editor-draft-back")) {
-                Text(stringResource(R.string.product_editor_return_to_edit))
             }
         }
     )

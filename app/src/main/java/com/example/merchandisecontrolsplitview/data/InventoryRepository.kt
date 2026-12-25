@@ -681,7 +681,8 @@ class DefaultInventoryRepository(
     private data class ProductPricePushResult(
         val count: Int,
         val remoteIds: List<String>,
-        val skippedForeignKey: Int = 0
+        val skippedForeignKey: Int = 0,
+        val hasRejectedPrices: Boolean = false
     )
 
     private data class SyncEventDrainResult(
@@ -1786,14 +1787,22 @@ class DefaultInventoryRepository(
         withContext(Dispatchers.IO) {
             val b6Ticket=b6BeginSource("delete",product.id)
             try { db.withTransaction {
-                productRemoteRefDao.getByProductId(product.id)?.remoteId?.let { rid ->
+                require(productDao.getById(product.id) == product) { "Product changed before archive confirmation" }
+                productRemoteRefDao.getByProductId(product.id)?.let { ref ->
+                    val rid = ref.remoteId
+                    // A missing remote revision cannot authorize a remote delete.
+                    // Preserve the local intent for reconciliation without sending it.
+                    val version = ref.remoteUpdatedAt?.takeIf { it.isNotBlank() }
                     val intent=PendingCatalogTombstone(
+                            expectedUpdatedAt = version,
+                            archiveBlock = if (version == null) "missing_revision" else null,
                             entityType = PendingCatalogTombstoneEntityTypes.PRODUCT,
                             remoteId = rid,
                             enqueuedAtMs = System.currentTimeMillis(),
                             attemptCount = 0
                         )
                     val intentID=pendingCatalogTombstoneDao.insert(intent)
+                    check(intentID != -1L) { "An earlier archive is unresolved" }
                     if(b6Ticket!=null) PilotCommitTrace.b6CaptureDelete(product,intent.copy(id=intentID))
                     retireAcknowledgedPriceBodiesForProductDelete(db, product.id, rid)
                 }
@@ -4575,7 +4584,7 @@ class DefaultInventoryRepository(
                             canonicalOwnerUserId,
                             progressReporter,
                             shopId = shopId
-                        ).count
+                        ).also { priceSyncFailed = it.hasRejectedPrices }.count
                     }
                 } catch (e: CancellationException) {
                     throw e
@@ -4681,7 +4690,7 @@ class DefaultInventoryRepository(
                             progressReporter = progressReporter,
                             shopId = shopId,
                             requireProductSynced = true
-                        ).count
+                        ).also { priceSyncFailed = it.hasRejectedPrices }.count
                     }
                 } catch (e: CancellationException) {
                     throw e
@@ -4847,6 +4856,7 @@ class DefaultInventoryRepository(
                             shopId = shopId,
                             requireProductSynced = true
                         )
+                        priceSyncFailed = pushedPrices.hasRejectedPrices
                     }
                 } catch (e: CancellationException) {
                     throw e
@@ -8702,7 +8712,21 @@ class DefaultInventoryRepository(
         val replayedPrices = businessWriteOutbox.replay(ownerUserId,shopId,setOf("PRICES")) {
             businessScopedRemoteCall { priceRemote.upsertProductPrices(it.payload.prices,it.shop) }
         }
-        val candidates = priceDao.getAllForCloudPush()
+        // A 23505 receipt still owns these immutable local price rows. Reassigning
+        // new remote IDs on every launch would create an unbounded outbox.
+        val pendingPrices = priceDao.getAllForCloudPush()
+        val rejectedIds = if (pendingPrices.isEmpty()) emptySet() else {
+            val store = shopId?.let { "shop:$it" }.orEmpty()
+            readLocalBusinessEntries(db, ownerUserId, store).asSequence()
+                .filter { it.eventType == BUSINESS_WRITE_EVENT && it.domain == "PRICES" }
+                .filter { BusinessResolutionLedger.hasNoCommitProof(it) &&
+                    resolutionJson.decodeFromString<BusinessWriteNoCommitProof>(requireNotNull(it.lastErrorType)).sqlState == "23505" }
+                .flatMap { decodeResolutionAttempt(it).payload.revisions.asSequence() }
+                .map { requireNotNull(it.localPriceId) }
+                .toSet()
+        }
+        val candidates = if (rejectedIds.isEmpty()) pendingPrices else pendingPrices.filterNot { it.id in rejectedIds }
+        val hasRejectedPrices = candidates.size < pendingPrices.size
         val rows = if (requireProductSynced) {
             candidates.filter { row ->
                 val ref = productRemoteRefDao.getByProductId(row.productId)
@@ -8719,7 +8743,8 @@ class DefaultInventoryRepository(
                     "batchSize=$PRODUCT_PRICE_PUSH_CHUNK batchCount=0 avgBatchMs=0"
             )
             return ProductPricePushResult(count = replayedPrices.sumOf { it.payload.revisions.size },
-                remoteIds = replayedPrices.flatMap { it.payload.revisions.map { r -> r.remoteId } }.distinct())
+                remoteIds = replayedPrices.flatMap { it.payload.revisions.map { r -> r.remoteId } }.distinct(),
+                hasRejectedPrices = hasRejectedPrices)
         }
         var pushed = replayedPrices.sumOf { it.payload.revisions.size }
         var processed = 0
@@ -8803,7 +8828,8 @@ class DefaultInventoryRepository(
         return ProductPricePushResult(
             count = pushed,
             remoteIds = pushedRemoteIds.distinct(),
-            skippedForeignKey = skippedForeignKey
+            skippedForeignKey = skippedForeignKey,
+            hasRejectedPrices = hasRejectedPrices
         )
     }
 
@@ -9325,11 +9351,26 @@ class DefaultInventoryRepository(
                         skippedMissingDependencyRef++
                     } else if (!patch.isEmpty) {
                         val startedAt = System.currentTimeMillis()
-                        businessWriteOutbox.executeVerified(ownerUserId,shopId,BusinessWritePayload("PATCH",
-                            patchId=CatalogTextCanonicalizer.remoteId(ref.remoteId),patch=patch,
-                            revisions=listOf(productWriteRevision(productForPush,ref,ownerUserId,shopId)))) {
-                            sendCatalogBusinessWrite(remote,it)
-                        }.getOrThrow()
+                        // Seal the version of the row the operator actually edited. A newer
+                        // read at dispatch time must never authorize this earlier intent.
+                        val version = ref.remoteUpdatedAt?.takeIf { shopId != null && it.isNotBlank() }
+                        val payload = BusinessWritePayload(
+                            kind = if (version != null) "PATCH_CONDITIONAL" else "PATCH",
+                            patchId = CatalogTextCanonicalizer.remoteId(ref.remoteId),
+                            patch = patch,
+                            revisions = listOf(productWriteRevision(productForPush, ref, ownerUserId, shopId)),
+                            expectedUpdatedAt = version
+                        )
+                        val result = businessWriteOutbox.executeVerified(ownerUserId, shopId, payload) {
+                            sendCatalogBusinessWrite(remote, it)
+                        }
+                        if (result.exceptionOrNull() is BusinessWriteConditionalNoMatch) {
+                            // The outbox retains the rejected intent for explicit review.
+                            accumulator.completed++
+                            reportProductPushProgress(progressReporter, accumulator.completed, candidates.size)
+                            continue
+                        }
+                        result.getOrThrow()
                         accumulator.totalBatchMs += System.currentTimeMillis() - startedAt
                         accumulator.batchCount++
                         accumulator.pushed++
@@ -10260,13 +10301,16 @@ class DefaultInventoryRepository(
         val categories = mutableListOf<String>()
         val products = mutableListOf<String>()
         for (row in pending) {
+            val isProduct = row.entityType == PendingCatalogTombstoneEntityTypes.PRODUCT
+            if (isProduct && (row.expectedUpdatedAt.isNullOrBlank() || row.archiveBlock != null)) continue
             val deletedAt = java.time.Instant.now().toString()
             val patch = CatalogTombstonePatch(
                 id = CatalogTextCanonicalizer.remoteId(row.remoteId),
                 ownerUserId = CatalogTextCanonicalizer.remoteId(ownerUserId),
                 shopId = CatalogTextCanonicalizer.optionalRemoteId(shopId),
                 deletedAt = deletedAt,
-                updatedAt = deletedAt
+                updatedAt = deletedAt,
+                expectedUpdatedAt = row.expectedUpdatedAt
             )
             PilotCommitTrace.b6DeleteDispatched(row,patch, lease = b6CurrentLease())
             val outcome = businessScopedRemoteCall {
@@ -10278,6 +10322,12 @@ class DefaultInventoryRepository(
                 }
             }
             PilotCommitTrace.b6DeleteResponse(row,outcome.isSuccess, lease = b6CurrentLease())
+            if (isProduct && outcome.exceptionOrNull() is ProductArchiveUnconfirmed) {
+                requireCurrentBusinessDataScope()
+                // A missing row can also mean the earlier response was lost. Keep the intent.
+                pendingCatalogTombstoneDao.blockArchive(row.id)
+                continue
+            }
             outcome.onFailure {
                 requireCurrentBusinessDataScope()
                 pendingCatalogTombstoneDao.incrementAttempt(row.id)
