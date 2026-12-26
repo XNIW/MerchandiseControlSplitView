@@ -755,6 +755,34 @@ class DatabaseViewModel(
 
     fun productImagesConfigured(): Boolean = productImageService.isConfigured
 
+    private var listedEditorRequest = 0L
+
+    // Paging can retain an earlier projection after Room has accepted a peer
+    // change. Use the tapped row for identity only. Never rebase an open draft.
+    internal suspend fun openListedProductEditor(row: Product) {
+        if (row.id <= 0L || _productEditorTarget.value != null || productEditorSaveJob?.isActive == true) return
+        val request = ++listedEditorRequest
+        val session = _productEditorSessionId.value
+        val admission = localReadGate.snapshot()
+        if (!admission.allowed || admission.key == null) return
+        val current = try {
+            // The repository owns the local read flight, including offline access.
+            repository.getProductForEditorReview(row.id)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            null
+        }
+        currentCoroutineContext().ensureActive()
+        if (request != listedEditorRequest || session != _productEditorSessionId.value ||
+            _selectedHubTab.value != DatabaseHubTab.PRODUCTS || !localReadGate.isCurrent(admission)) return
+        if (current == null || current.id != row.id || current.barcode != row.barcode) {
+            _uiState.value = UiState.Error(editorMessage(R.string.catalog_conflict_scope_unavailable))
+            return
+        }
+        openProductEditor(current)
+    }
+
     fun openProductEditor(product: Product) {
         MobileSyncInteractionTestHooks.emit(Event.EDITOR_OPEN, product.id)
         if (productEditorSaveJob?.isActive == true || _productEditorTarget.value != null) return
@@ -996,6 +1024,7 @@ class DatabaseViewModel(
         editorMessage(R.string.catalog_conflict_blocked)
 
     fun dismissProductEditor() {
+        listedEditorRequest++
         if (productEditorSaveJob?.isActive == true &&
             _productEditorOperationState.value != ProductEditorOperationState.Saved
         ) return

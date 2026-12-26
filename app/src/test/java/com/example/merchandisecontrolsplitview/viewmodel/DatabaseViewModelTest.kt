@@ -814,6 +814,60 @@ class DatabaseViewModelTest {
     }
 
     @Test
+    fun listedEditorUsesCurrentLocalProductAndKeepsTheOpenDraft() = runTest {
+        val stale = sampleProduct(170L, "000028").copy(retailPrice = 1200.0)
+        val current = stale.copy(retailPrice = 1550.0, stockQuantity = 4.125)
+        coEvery { repository.getProductForEditorReview(stale.id) } returns current
+        viewModel.openListedProductEditor(stale)
+        assertEquals(current, viewModel.productEditorTarget.value)
+        val session = viewModel.productEditorSessionId.value
+        viewModel.openListedProductEditor(stale.copy(retailPrice = 1990.0))
+        assertEquals(current, viewModel.productEditorTarget.value)
+        assertEquals(session, viewModel.productEditorSessionId.value)
+        coVerify(exactly = 1) { repository.getProductForEditorReview(stale.id) }
+        coVerify(exactly = 0) { repository.updateProductFromEditor(any(), any(), any()) }
+    }
+
+    @Test
+    fun listedEditorRejectsMissingReplacedAndUnavailableRows() = runTest {
+        val row = sampleProduct(171L, "000029")
+        coEvery { repository.getProductForEditorReview(row.id) } returns null
+        viewModel.openListedProductEditor(row)
+        assertNull(viewModel.productEditorTarget.value)
+        assertTrue(viewModel.uiState.value is UiState.Error)
+        coEvery { repository.getProductForEditorReview(row.id) } returns row.copy(barcode = "000030")
+        viewModel.openListedProductEditor(row)
+        assertNull(viewModel.productEditorTarget.value)
+        coEvery { repository.getProductForEditorReview(row.id) } throws IllegalStateException("local read failed")
+        viewModel.openListedProductEditor(row)
+        assertNull(viewModel.productEditorTarget.value)
+    }
+
+    @Test
+    fun listedEditorIgnoresLateReadAfterNewTapDismissalOrSignOut() = runTest {
+        val (vm, auth) = persistedReviewViewModel()
+        val a = sampleProduct(172L, "000031")
+        val b = sampleProduct(173L, "000032")
+        coEvery { repository.getProductForEditorReview(b.id) } returns b
+        repeat(3) { step ->
+            val hold = CompletableDeferred<Product>()
+            coEvery { repository.getProductForEditorReview(a.id) } coAnswers { hold.await() }
+            val first = async { vm.openListedProductEditor(a) }
+            runCurrent()
+            assertFalse(first.isCompleted)
+            when (step) {
+                0 -> vm.openListedProductEditor(b)
+                1 -> vm.dismissProductEditor()
+                else -> auth.value = AuthState.SignedOut
+            }
+            hold.complete(a)
+            first.await()
+            assertEquals(if (step == 0) b else null, vm.productEditorTarget.value)
+            vm.dismissProductEditor()
+        }
+    }
+
+    @Test
     fun `reopening a record preserves the active editor opening base and session`() = runTest {
         val baseline = sampleProduct(id = 144L, barcode = "R3-REOPEN", productName = "Opening base")
         viewModel.openProductEditor(baseline)

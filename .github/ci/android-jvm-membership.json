@@ -7315,6 +7315,18 @@
         },
         {
           "classname": "com.example.merchandisecontrolsplitview.viewmodel.DatabaseViewModelTest",
+          "name": "listedEditorIgnoresLateReadAfterNewTapDismissalOrSignOut"
+        },
+        {
+          "classname": "com.example.merchandisecontrolsplitview.viewmodel.DatabaseViewModelTest",
+          "name": "listedEditorRejectsMissingReplacedAndUnavailableRows"
+        },
+        {
+          "classname": "com.example.merchandisecontrolsplitview.viewmodel.DatabaseViewModelTest",
+          "name": "listedEditorUsesCurrentLocalProductAndKeepsTheOpenDraft"
+        },
+        {
+          "classname": "com.example.merchandisecontrolsplitview.viewmodel.DatabaseViewModelTest",
           "name": "missing review target keeps the draft and cannot recreate the record"
         },
         {
@@ -7946,7 +7958,7 @@
           "name": "everyAsciiSubstitutionVersionVariantAndSeparatorMatchesTheRecoveryContract"
         }
       ],
-      "total": 1916,
+      "total": 1919,
       "class_count": 118,
       "allowed_skips": [
         {

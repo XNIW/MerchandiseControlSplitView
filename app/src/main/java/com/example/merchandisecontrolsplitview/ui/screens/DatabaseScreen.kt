@@ -50,6 +50,7 @@ import com.example.merchandisecontrolsplitview.viewmodel.StorefrontListFilter
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
 import com.journeyapps.barcodescanner.ScanOptions.ALL_CODE_TYPES
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.launch
 
 private val RootBottomClearance = 104.dp
@@ -462,7 +463,11 @@ fun DatabaseScreen(
                                     visible = visible
                                 )
                             },
-                            onProductClick = viewModel::openProductEditor,
+                            onProductClick = { product ->
+                                scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                                    viewModel.openListedProductEditor(product)
+                                }
+                            },
                             onProductImageClick = { product ->
                                 imagePreviewProduct = product
                                 viewModel.loadProductImageProgressively(
